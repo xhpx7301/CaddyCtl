@@ -7,9 +7,17 @@
 set -uo pipefail
 
 readonly PROJECT_NAME="CaddyCtl"
-readonly MANAGER_VERSION="3.3.67"
+readonly MANAGER_VERSION="3.3.68"
 readonly MANAGER_SOURCE_URL="${CADDYCTL_SOURCE_URL:-https://raw.githubusercontent.com/xhpx7301/CaddyCtl/main/caddyctl.sh}"
-readonly REAL_CADDY="/usr/bin/caddy"
+if [[ -f /etc/alpine-release ]]; then
+  readonly CADDY_SERVICE_MANAGER=openrc
+  readonly REAL_CADDY="/usr/sbin/caddy"
+  readonly CADDY_L4_SERVICE_DROPIN="/etc/caddy/caddyctl-l4.openrc"
+else
+  readonly CADDY_SERVICE_MANAGER=systemd
+  readonly REAL_CADDY="/usr/bin/caddy"
+  readonly CADDY_L4_SERVICE_DROPIN="/etc/systemd/system/caddy.service.d/caddyctl-l4.conf"
+fi
 readonly CADDYFILE="/etc/caddy/Caddyfile"
 readonly SITES_DIR="/etc/caddy/sites"
 readonly CADDY_CONFIG_DIR="/etc/caddy"
@@ -23,7 +31,10 @@ readonly LEGACY_LISTENER_COMMAND="/usr/local/bin/caddyctl-listen"
 readonly LEGACY_MANAGER_COMMAND="/usr/local/bin/caddy"
 readonly CADDY_L4_BINARY="/usr/local/bin/caddy-l4"
 readonly CADDY_L4_CACHE_BINARY="/var/cache/caddyctl/caddy-l4"
-readonly CADDY_L4_SERVICE_DROPIN="/etc/systemd/system/caddy.service.d/caddyctl-l4.conf"
+readonly CADDY_L4_OPENRC_SERVICE="caddy.caddyctl-l4"
+readonly CADDY_OPENRC_INIT_DIR="/etc/init.d"
+readonly CADDY_OPENRC_CONFIG="/etc/conf.d/caddy"
+readonly CADDY_OPENRC_LOG="/var/log/caddy.log"
 readonly CADDY_L4_STATE_FILE="/etc/caddy/caddyctl-layer4.tsv"
 readonly CADDY_L4_DISABLED_SITE_SUFFIX=".caddyctl-disabled"
 readonly CADDY_L4_MARKER_BEGIN="# BEGIN CADDYCTL LAYER4"
@@ -157,7 +168,7 @@ install_caddy_l4_artifact() {
 }
 
 caddy_runtime_binary() {
-  if caddy_l4_binary_has_listener_module "$CADDY_L4_BINARY"; then
+  if caddy_l4_config_present; then
     printf '%s\n' "$CADDY_L4_BINARY"
   else
     printf '%s\n' "$REAL_CADDY"
@@ -292,12 +303,93 @@ install_caddy_l4_prebuilt() {
 }
 
 detect_package_manager() {
-  if command -v apt-get >/dev/null 2>&1; then
+  if uses_openrc && command -v apk >/dev/null 2>&1; then
+    printf 'apk\n'
+  elif command -v apt-get >/dev/null 2>&1; then
     printf 'apt\n'
   elif command -v dnf >/dev/null 2>&1; then
     printf 'dnf\n'
   else
     printf 'unsupported\n'
+  fi
+}
+
+uses_openrc() {
+  [[ "$CADDY_SERVICE_MANAGER" == openrc ]]
+}
+
+caddy_service_available() {
+  if uses_openrc; then
+    command -v rc-service >/dev/null && command -v rc-update >/dev/null
+  else
+    command -v systemctl >/dev/null
+  fi
+}
+
+require_caddy_service_manager() {
+  caddy_service_available || {
+    error "未检测到 ${CADDY_SERVICE_MANAGER} 服务管理命令。Alpine 需要 OpenRC，其他受支持的发行版需要 systemd。"
+    return 1
+  }
+}
+
+openrc_caddy_service_name() {
+  if caddy_l4_config_present; then
+    printf '%s\n' "$CADDY_L4_OPENRC_SERVICE"
+  else
+    printf 'caddy\n'
+  fi
+}
+
+openrc_caddy_runlevels() {
+  rc-update show | awk -v service="$1" '$1 == service && $2 == "|" {for (i=3; i<=NF; i++) print $i}'
+}
+
+openrc_l4_service_is_managed() {
+  grep -Fxq '# Managed by CaddyCtl' "${CADDY_OPENRC_INIT_DIR}/${CADDY_L4_OPENRC_SERVICE}" 2>/dev/null
+}
+
+caddy_service() {
+  local action="$1" service previous runlevel runlevels enabled_runlevels
+  shift
+  if ! uses_openrc; then
+    systemctl "$action" "$@" caddy
+    return $?
+  fi
+
+  service="$(openrc_caddy_service_name)"
+  case "$action" in
+    enable)
+      runlevels="$(openrc_caddy_runlevels "$service")" || return 1
+      [[ -n "$runlevels" ]] || rc-update add "$service" default
+      ;;
+    restart)
+      previous=caddy
+      [[ "$service" != caddy ]] || previous="$CADDY_L4_OPENRC_SERVICE"
+      runlevels=""
+      if { [[ "$previous" == caddy ]] || openrc_l4_service_is_managed; } && rc-service -e "$previous"; then
+        runlevels="$(openrc_caddy_runlevels "$previous")" || return 1
+        rc-service "$previous" stop || return 1
+      fi
+      rc-service "$service" restart || return 1
+      enabled_runlevels="$(openrc_caddy_runlevels "$service")" || return 1
+      while IFS= read -r runlevel; do
+        [[ -n "$runlevel" ]] || continue
+        rc-update delete "$previous" "$runlevel" || return 1
+        if ! grep -Fxq -- "$runlevel" <<<"$enabled_runlevels" && ! rc-update add "$service" "$runlevel"; then
+          rc-update add "$previous" "$runlevel"
+          return 1
+        fi
+      done <<<"$runlevels"
+      ;;
+    is-active) rc-service "$service" status >/dev/null 2>&1 ;;
+    *) rc-service "$service" "$action" ;;
+  esac
+}
+
+refresh_caddy_service_definition() {
+  if ! uses_openrc; then
+    systemctl daemon-reload
   fi
 }
 
@@ -565,12 +657,18 @@ update_manager() {
 
 caddy_service_identity() {
   local service_user service_group
-  service_user="$(systemctl show caddy --property=User --value 2>/dev/null)" || return 1
-  service_user="${service_user:-root}"
-  service_group="$(systemctl show caddy --property=Group --value 2>/dev/null)" || return 1
-  service_group="${service_group:-$(id -gn "$service_user")}"
+  if uses_openrc; then
+    # The Alpine package's init script sets command_user=caddy:caddy.
+    service_user=caddy
+    service_group=caddy
+  else
+    service_user="$(systemctl show caddy --property=User --value 2>/dev/null)" || return 1
+    service_user="${service_user:-root}"
+    service_group="$(systemctl show caddy --property=Group --value 2>/dev/null)" || return 1
+    service_group="${service_group:-$(id -gn "$service_user")}"
+  fi
   id "$service_user" >/dev/null 2>&1 && [[ -n "$service_group" ]] || {
-    error "无法确定 Caddy 服务用户和用户组，请检查 systemctl cat caddy。"
+    error "无法确定 Caddy 服务用户和用户组，请检查软件包的服务配置。"
     return 1
   }
   printf '%s\t%s\n' "$service_user" "$service_group"
@@ -858,13 +956,13 @@ apply_caddy_l4_state() {
     return 1
   }
   runtime="$(caddy_runtime_binary)"
-  if ! validate_caddy_config "$runtime" || ! systemctl restart caddy; then
+  if ! validate_caddy_config "$runtime" || ! caddy_service restart; then
     error "新映射校验或重启失败，恢复之前配置。"
     cp -a "$old_caddy" "$CADDYFILE"
     cp -a "$old_state" "$CADDY_L4_STATE_FILE"
     if [[ -n "$panel_domain" ]]; then restore_caddy_l4_panel_site "$panel_domain" "$site_existed" "$old_site"; fi
     [[ -z "$old_panel_site_backup" ]] || install -m 0644 "$old_panel_site_backup" "$old_panel_site_path"
-    systemctl restart caddy >/dev/null 2>&1 || true
+    caddy_service restart >/dev/null 2>&1 || true
     rm -f "$old_caddy" "$old_state" "$old_site" "$old_panel_site_backup"
     return 1
   fi
@@ -1126,19 +1224,19 @@ enable_saved_caddy_l4() {
     if [[ "$caddyfile_existed" == true ]]; then cp -a "${snapshot_dir}/Caddyfile" "$CADDYFILE"; else rm -f -- "$CADDYFILE"; fi
     if [[ "$site_existed" == true ]]; then cp -a "${snapshot_dir}/panel.caddy" "$target"; elif [[ -n "$target" ]]; then rm -f -- "$target"; fi
     if [[ "$dropin_existed" == true ]]; then install -d -m 0755 "$(dirname "$CADDY_L4_SERVICE_DROPIN")"; cp -a "${snapshot_dir}/caddyctl-l4.conf" "$CADDY_L4_SERVICE_DROPIN"; fi
-    systemctl daemon-reload >/dev/null 2>&1 || true
+    refresh_caddy_service_definition >/dev/null 2>&1 || true
     rm -rf -- "$snapshot_dir"; return 1
   fi
   runtime="$(caddy_runtime_binary)"
-  if ! validate_caddy_config "$runtime" || ! systemctl restart caddy; then
+  if ! validate_caddy_config "$runtime" || ! caddy_service restart; then
     error "重新启用后的配置校验或重启失败，正在恢复。"
     remove_caddy_l4_block >/dev/null 2>&1 || true
     disable_caddy_l4_service >/dev/null 2>&1 || true
     if [[ "$caddyfile_existed" == true ]]; then cp -a "${snapshot_dir}/Caddyfile" "$CADDYFILE"; else rm -f -- "$CADDYFILE"; fi
     if [[ "$site_existed" == true ]]; then cp -a "${snapshot_dir}/panel.caddy" "$target"; elif [[ -n "$target" ]]; then rm -f -- "$target"; fi
     if [[ "$dropin_existed" == true ]]; then install -d -m 0755 "$(dirname "$CADDY_L4_SERVICE_DROPIN")"; cp -a "${snapshot_dir}/caddyctl-l4.conf" "$CADDY_L4_SERVICE_DROPIN"; fi
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl restart caddy >/dev/null 2>&1 || true
+    refresh_caddy_service_definition >/dev/null 2>&1 || true
+    caddy_service restart >/dev/null 2>&1 || true
     rm -rf -- "$snapshot_dir"; return 1
   fi
   [[ -z "$site_rollback" ]] || rm -f -- "$site_rollback"
@@ -1275,18 +1373,44 @@ install_caddy_l4_binary() {
 }
 
 enable_caddy_l4_service() {
-  install -d -m 0755 "$(dirname "$CADDY_L4_SERVICE_DROPIN")"
-  cat >"$CADDY_L4_SERVICE_DROPIN" <<EOF
+  local service_path="${CADDY_OPENRC_INIT_DIR}/${CADDY_L4_OPENRC_SERVICE}" temp_file
+
+  if uses_openrc; then
+    prepare_openrc_caddy_logs || return 1
+    if [[ -e "$service_path" ]] && ! openrc_l4_service_is_managed; then
+      error "OpenRC 服务文件已存在：$service_path"
+      return 1
+    fi
+    temp_file="$(mktemp "${service_path}.XXXXXX")" || return 1
+    if ! cat >"$temp_file" <<EOF
+#!/sbin/openrc-run
+# Managed by CaddyCtl
+. ${CADDY_OPENRC_INIT_DIR}/caddy
+command=$CADDY_L4_BINARY
+EOF
+    then
+      rm -f -- "$temp_file"
+      return 1
+    fi
+    if ! chmod 0755 "$temp_file" || ! mv -f -- "$temp_file" "$service_path"; then
+      rm -f -- "$temp_file"
+      return 1
+    fi
+    printf '# %s run\n' "$CADDY_L4_BINARY" >"$CADDY_L4_SERVICE_DROPIN"
+    return $?
+  fi
+
+  install -d -m 0755 "$(dirname "$CADDY_L4_SERVICE_DROPIN")" || return 1
+  cat >"$CADDY_L4_SERVICE_DROPIN" <<EOF || return 1
 [Service]
 ExecStart=
 ExecStart=$CADDY_L4_BINARY run --environ --config $CADDYFILE --adapter caddyfile
 EOF
-  systemctl daemon-reload
+  refresh_caddy_service_definition
 }
 
 disable_caddy_l4_service() {
-  rm -f -- "$CADDY_L4_SERVICE_DROPIN"
-  systemctl daemon-reload
+  rm -f -- "$CADDY_L4_SERVICE_DROPIN" && refresh_caddy_service_definition
 }
 
 configure_caddy_l4() {
@@ -1365,11 +1489,11 @@ configure_caddy_l4() {
     if [[ "$dropin_existed" == true ]]; then cp -a "${snapshot_dir}/caddyctl-l4.conf" "$CADDY_L4_SERVICE_DROPIN"; else rm -f -- "$CADDY_L4_SERVICE_DROPIN"; fi
     if [[ "$state_existed" == true ]]; then cp -a "${snapshot_dir}/state.tsv" "$CADDY_L4_STATE_FILE"; else rm -f -- "$CADDY_L4_STATE_FILE"; fi
     if [[ "$caddyfile_existed" == true ]]; then cp -a "${snapshot_dir}/Caddyfile" "$CADDYFILE"; else rm -f -- "$CADDYFILE"; fi
-    systemctl daemon-reload >/dev/null 2>&1 || true
+    refresh_caddy_service_definition >/dev/null 2>&1 || true
     rm -rf -- "$snapshot_dir"; return 1
   }
   runtime="$(caddy_runtime_binary)"
-  if ! validate_caddy_config "$runtime" || ! systemctl restart caddy; then
+  if ! validate_caddy_config "$runtime" || ! caddy_service restart; then
     error "caddy-l4 配置校验或 Caddy 重启失败，正在恢复。"
     disable_caddy_l4_service
     remove_caddy_l4_block || true
@@ -1377,8 +1501,8 @@ configure_caddy_l4() {
     if [[ "$dropin_existed" == true ]]; then install -d -m 0755 "$(dirname "$CADDY_L4_SERVICE_DROPIN")"; cp -a "${snapshot_dir}/caddyctl-l4.conf" "$CADDY_L4_SERVICE_DROPIN"; fi
     if [[ "$state_existed" == true ]]; then cp -a "${snapshot_dir}/state.tsv" "$CADDY_L4_STATE_FILE"; else rm -f -- "$CADDY_L4_STATE_FILE"; fi
     if [[ "$caddyfile_existed" == true ]]; then cp -a "${snapshot_dir}/Caddyfile" "$CADDYFILE"; else rm -f -- "$CADDYFILE"; fi
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl restart caddy >/dev/null 2>&1 || true
+    refresh_caddy_service_definition >/dev/null 2>&1 || true
+    caddy_service restart >/dev/null 2>&1 || true
     rm -rf -- "$snapshot_dir"; return 1
   fi
   rm -rf -- "$snapshot_dir"
@@ -1426,7 +1550,7 @@ disable_caddy_l4() {
   done
   disable_caddy_l4_service
   runtime="$REAL_CADDY"
-  if ! validate_caddy_config "$runtime" || ! systemctl restart caddy; then
+  if ! validate_caddy_config "$runtime" || ! caddy_service restart; then
     error "关闭复用后的校验或重启失败，正在恢复原配置。"
     cp -a "${temp_dir}/Caddyfile" "$CADDYFILE"
     if [[ "$had_dropin" == true ]]; then
@@ -1435,8 +1559,8 @@ disable_caddy_l4() {
     fi
     cp -a "$site_backup_dir"/. "$SITES_DIR"/ 2>/dev/null || true
     [[ -z "$disabled_panel_site" ]] || rm -f -- "$disabled_panel_site"
-    systemctl daemon-reload
-    systemctl restart caddy >/dev/null 2>&1 || true
+    refresh_caddy_service_definition
+    caddy_service restart >/dev/null 2>&1 || true
     rm -rf -- "$temp_dir"
     return 1
   fi
@@ -1675,25 +1799,46 @@ install_caddy_dnf() {
   dnf install -y caddy
 }
 
+install_caddy_apk() {
+  apk add --update-cache "$@" caddy caddy-openrc coreutils cmd:runuser || {
+    error "通过 apk 安装或更新失败。请确认当前 Alpine 版本的 community 仓库已启用，并检查上方错误。"
+    return 1
+  }
+}
+
+prepare_openrc_caddy_logs() {
+  if ! grep -Fxq '# CaddyCtl service log defaults' "$CADDY_OPENRC_CONFIG" 2>/dev/null; then
+    mkdir -p -- "$(dirname "$CADDY_OPENRC_CONFIG")" || return 1
+    cat >>"$CADDY_OPENRC_CONFIG" <<EOF || return 1
+
+# CaddyCtl service log defaults
+[ -n "\${output_logger:-}" ] || : "\${output_log:=$CADDY_OPENRC_LOG}"
+[ -n "\${error_logger:-}" ] || : "\${error_log:=$CADDY_OPENRC_LOG}"
+EOF
+  fi
+  if [[ ! -e "$CADDY_OPENRC_LOG" ]]; then
+    # OpenRC opens the log after switching to the Caddy service user.
+    install -o caddy -g caddy -m 0600 /dev/null "$CADDY_OPENRC_LOG" || return 1
+  fi
+}
+
 install_caddy() {
   local package_manager
 
-  if ! command -v systemctl >/dev/null 2>&1; then
-    error "当前脚本面向使用 systemd 的 Linux 发行版，未检测到 systemctl。"
-    return 1
-  fi
+  require_caddy_service_manager || return 1
 
-  if [[ -x "$REAL_CADDY" ]]; then
+  if [[ -x "$REAL_CADDY" ]] && ! uses_openrc; then
     warn "Caddy 已安装：$($REAL_CADDY version 2>/dev/null || printf '版本未知')"
   else
     package_manager="$(detect_package_manager)"
-    info "正在使用 ${package_manager} 安装 Caddy 官方稳定版..."
+    info "正在使用 ${package_manager} 安装 Caddy 软件包..."
 
     case "$package_manager" in
       apt) install_caddy_apt || { error "通过 apt 安装失败。"; return 1; } ;;
       dnf) install_caddy_dnf || { error "通过 dnf 安装失败。"; return 1; } ;;
+      apk) install_caddy_apk || return 1 ;;
       *)
-        error "暂不支持此发行版。支持使用 systemd 的 Debian/Ubuntu 和 Fedora/RHEL(dnf)。"
+        error "暂不支持此发行版。支持 Debian/Ubuntu、Fedora/RHEL(dnf) 和 Alpine(OpenRC)。"
         return 1
         ;;
     esac
@@ -1704,6 +1849,12 @@ install_caddy() {
     return 1
   fi
 
+  if uses_openrc; then
+    prepare_openrc_caddy_logs || return 1
+    if caddy_l4_config_present; then
+      install_caddy_l4_binary && enable_caddy_l4_service || return 1
+    fi
+  fi
   initialize_caddyfile || return 1
   install_manager_command || return 1
 
@@ -1712,8 +1863,8 @@ install_caddy() {
     return 1
   fi
 
-  systemctl enable caddy >/dev/null 2>&1 || true
-  if systemctl restart caddy; then
+  caddy_service enable >/dev/null 2>&1 || warn "无法设置 Caddy 开机自启。"
+  if caddy_service restart; then
     success "Caddy 已安装并启动。以后输入 caddyctl 即可打开管理菜单。"
     info "官方 CLI 保持不变，例如：caddy version、caddy validate --config $CADDYFILE"
   else
@@ -1725,6 +1876,7 @@ install_caddy() {
 update_caddy() {
   local package_manager update_succeeded=0
 
+  require_caddy_service_manager || return 1
   if [[ ! -x "$REAL_CADDY" ]]; then
     warn "Caddy 尚未安装。"
     return 1
@@ -1750,6 +1902,11 @@ update_caddy() {
         update_succeeded=1
       fi
       ;;
+    apk)
+      if install_caddy_apk --upgrade; then
+        prepare_openrc_caddy_logs && initialize_caddyfile && update_succeeded=1
+      fi
+      ;;
     *)
       error "无法识别包管理器。"
       return 1
@@ -1761,17 +1918,18 @@ update_caddy() {
     return 1
   fi
 
-  if caddy_l4_enabled; then
+  if caddy_l4_config_present; then
     info "检测到已启用 caddy-l4，正在确保自定义 Caddy 二进制仍可用..."
     install_caddy_l4_binary || {
       error "caddy-l4 二进制准备失败，未重启 Caddy。"
       return 1
     }
+    if uses_openrc; then enable_caddy_l4_service || return 1; fi
   fi
 
   install_manager_command || return 1
   validate_caddy_config || return 1
-  systemctl restart caddy || {
+  caddy_service restart || {
     error "更新完成，但服务重启失败。请查看日志。"
     return 1
   }
@@ -1787,7 +1945,7 @@ install_or_update_caddy() {
 }
 
 remove_caddy_package() {
-  local package_manager
+  local package_manager service runlevel runlevels service_path
 
   if [[ ! -x "$REAL_CADDY" ]]; then
     warn "Caddy 当前未安装。"
@@ -1795,6 +1953,27 @@ remove_caddy_package() {
   fi
 
   backup_file "$CADDYFILE" "Caddyfile-before-uninstall"
+  if uses_openrc; then
+    require_caddy_service_manager || return 1
+    for service in caddy "$CADDY_L4_OPENRC_SERVICE"; do
+      if [[ "$service" == "$CADDY_L4_OPENRC_SERVICE" ]] && ! openrc_l4_service_is_managed; then continue; fi
+      rc-service -e "$service" || continue
+      rc-service "$service" stop || return 1
+      runlevels="$(openrc_caddy_runlevels "$service")" || return 1
+      while IFS= read -r runlevel; do
+        [[ -z "$runlevel" ]] || rc-update delete "$service" "$runlevel" || return 1
+      done <<<"$runlevels"
+    done
+    apk del caddy caddy-openrc || { error "软件包卸载失败。"; return 1; }
+    service_path="${CADDY_OPENRC_INIT_DIR}/${CADDY_L4_OPENRC_SERVICE}"
+    if openrc_l4_service_is_managed; then
+      rm -f -- "$service_path" || return 1
+    fi
+    # The configuration and marker let a later installation restore Layer 4.
+    rm -f -- "$CADDY_L4_BINARY"
+    return $?
+  fi
+
   if caddy_l4_enabled; then
     disable_caddy_l4_service
   fi
@@ -1921,17 +2100,17 @@ reload_validated_config() {
     return 1
   fi
 
-  if systemctl is-active --quiet caddy; then
+  if caddy_service is-active --quiet; then
     # The package unit's default ExecReload may call /usr/bin/caddy. When
     # caddy-l4 is active that binary cannot parse the layer4 module, so use
     # the service restart path and let the systemd drop-in start caddy-l4.
-    if caddy_l4_enabled; then
-      systemctl restart caddy
+    if ! uses_openrc && caddy_l4_enabled; then
+      caddy_service restart
     else
-      systemctl reload caddy
+      caddy_service reload
     fi
   else
-    systemctl start caddy
+    caddy_service start
   fi
 }
 
@@ -4500,7 +4679,8 @@ local_service_listener_assistant() {
 
   while true; do
     printf '\n%s本机服务端口监听助手%s\n' "$BOLD" "$RESET"
-    info "先列出本机服务，再输入需要查看或修改的端口。可将手工启动的 Kopia 接管为 systemd 服务。"
+    info "先列出本机服务，再输入需要查看的端口。"
+    if ! uses_openrc; then info "可将手工启动的 Kopia 接管为 systemd 服务。"; fi
     show_all_local_listeners
     read -r -p "输入需要管理的 TCP 端口；输入 d 查看全部 Docker 容器内部监听（查询后返回此处；直接回车返回主菜单）：" port
     [[ -n "$port" ]] || return 0
@@ -4536,6 +4716,10 @@ local_service_listener_assistant() {
     show_running_docker_containers
     info "请确认已升级到当前版本，并检查 docker inspect 的 Ports 信息。"
     return 1
+  fi
+  if uses_openrc; then
+    info "已识别进程：${process:-未知}。请在应用配置或对应的 OpenRC 服务中调整监听地址。"
+    return 0
   fi
   show_native_listener_launch_info "$listener"
   if [[ "$process" == "kopia" ]]; then
@@ -4610,11 +4794,21 @@ validate_and_reload() {
 }
 
 show_logs() {
+  printf '\n%sCaddy 最近 120 条服务日志%s\n' "$BOLD" "$RESET"
+  if uses_openrc; then
+    if [[ -s "$CADDY_OPENRC_LOG" ]]; then
+      tail -n 120 "$CADDY_OPENRC_LOG"
+    elif [[ -r /var/log/messages ]]; then
+      awk '/[[:space:]]caddy(\[[0-9]+\])?:/ {print}' /var/log/messages | tail -n 120
+    else
+      info "暂无服务日志。使用 CaddyCtl 安装或更新后，默认日志路径为 $CADDY_OPENRC_LOG。"
+    fi
+    return
+  fi
   if ! command -v journalctl >/dev/null 2>&1; then
     error "当前系统没有 journalctl。"
     return 1
   fi
-  printf '\n%sCaddy 最近 120 条服务日志%s\n' "$BOLD" "$RESET"
   journalctl -u caddy -n 120 --no-pager
 }
 
@@ -4638,9 +4832,27 @@ show_listeners() {
 }
 
 service_value() {
-  local action="$1"
-  if ! command -v systemctl >/dev/null 2>&1; then
+  local action="$1" service rc_status=0 runlevels
+  if ! caddy_service_available; then
     printf '不可用'
+    return
+  fi
+  if uses_openrc; then
+    service="$(openrc_caddy_service_name)"
+    rc-service -e "$service" || { printf '不可用'; return; }
+    if [[ "$action" == is-enabled ]]; then
+      runlevels="$(openrc_caddy_runlevels "$service")" || { printf '不可用'; return; }
+      if [[ -n "$runlevels" ]]; then printf 'enabled'; else printf 'disabled'; fi
+    else
+      rc-service "$service" status >/dev/null 2>&1 || rc_status=$?
+      case "$rc_status" in
+        0) printf 'active' ;;
+        3|16) printf 'inactive' ;;
+        4|8) printf 'activating' ;;
+        32|64) printf 'failed' ;;
+        *) printf '不可用' ;;
+      esac
+    fi
     return
   fi
   systemctl "$action" caddy 2>/dev/null || true
@@ -4737,6 +4949,14 @@ show_status_detail() {
   status_line
   printf '\n配置文件：%s\n' "$CADDYFILE"
   printf '站点配置目录：%s\n' "$SITES_DIR"
+
+  if uses_openrc; then
+    printf 'OpenRC 服务：%s\n' "$(openrc_caddy_service_name)"
+    if caddy_service_available && [[ -x "$REAL_CADDY" ]]; then
+      caddy_service status || true
+    fi
+    return 0
+  fi
 
   if ! command -v systemctl >/dev/null 2>&1; then
     warn "当前系统未提供 systemctl，无法读取更多服务详情。"

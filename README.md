@@ -21,7 +21,7 @@ curl -fsSL https://raw.githubusercontent.com/xhpx7301/CaddyCtl/main/install.sh |
 
 | 能力 | 说明 |
 | --- | --- |
-| Caddy 生命周期管理 | 安装、升级、卸载软件包，并管理 systemd 服务。 |
+| Caddy 生命周期管理 | 安装、升级、卸载软件包，并管理 systemd 或 OpenRC 服务。 |
 | 站点反向代理 | 创建、修改、查看和删除由 CaddyCtl 管理的站点配置。 |
 | Docker 连接向导 | 为宿主机上的 Caddy 生成 Docker 后端访问方案，并检查端口映射。 |
 | 诊断与维护 | 校验并重载配置、查看服务日志、检查端口监听和后端连通性。 |
@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/xhpx7301/CaddyCtl/main/install.sh |
 
 | 项目 | 要求 |
 | --- | --- |
-| 操作系统 | 使用 systemd 的 Debian/Ubuntu，或使用 dnf 的 Fedora/RHEL。 |
+| 操作系统 | 使用 systemd 的 Debian/Ubuntu 和 Fedora/RHEL（dnf），或使用 OpenRC 的 Alpine Linux。 |
 | 权限 | root，或具有 `sudo` 权限的交互式终端。 |
 | 网络 | 域名 DNS 记录指向服务器；公网放行 TCP 80、443。 |
 | 可选组件 | Docker 用于容器后端检测和连接向导。 |
@@ -57,6 +57,11 @@ chmod +x install.sh
 在 Debian/Ubuntu 上，CaddyCtl 默认使用 Caddy 官方 apt 软件源。若该源暂时不可用
 （例如 Cloudsmith 返回 `402 Payment Required`），脚本会自动切换到 Caddy GitHub
 Release，下载对应架构的 `.deb` 包并校验 SHA-512 后安装。后续更新也使用同样的回退流程。
+
+在 Alpine 上，先确认当前版本的 `community` 软件仓库已启用，并按需执行 `apk add bash curl`。
+打开 CaddyCtl 菜单后，选项 `5` 使用 `apk` 安装 Alpine 仓库中的 Caddy 及 OpenRC 服务，
+并安装配置校验所需的依赖。常规 OpenRC 服务名为 `caddy`，选项 `13` 默认读取 `/var/log/caddy.log`。
+如果已经手动安装了 Caddy，选项 `5` 会补齐所需依赖和站点配置导入。
 
 安装完成后，使用以下命令重新打开菜单：
 
@@ -91,8 +96,8 @@ export CADDYCTL_SOURCE_URL="https://example.com/path/caddyctl.sh"
 | `1` 更新 CaddyCtl 管理菜单 | 下载并替换管理脚本，不改动 Caddy、站点配置或证书。成功后自动重新打开新版本。 |
 | `2` 本机服务端口监听助手 | 检查本机 TCP 服务、Docker 容器和 systemd 服务的监听方式，并提供受限的调整向导。 |
 | `3` 网关设置 | 查看运行中的 NPM 容器网络、网关和同网络容器；查看 Docker 系统默认 `bridge` 网络，并将容器服务加入 Docker 网络或从网络移除。 |
-| `4` 查看运行状态 | 显示 Caddy 安装状态、服务状态、开机启动和站点数量；可查看 systemd 原始详情。 |
-| `5` 安装或更新 Caddy | 未安装时安装官方稳定版；已安装时更新软件包并重启服务。 |
+| `4` 查看运行状态 | 显示 Caddy 安装状态、服务状态、开机启动、站点数量和服务详情。 |
+| `5` 安装或更新 Caddy | 安装软件包，或更新已安装的软件包并重启服务。 |
 | `6` 新增反向代理 | 手动填写后端，或进入 Docker 容器连接向导。 |
 | `7` 修改现有反向代理 | 先按编号选择站点；后端地址、端口和协议直接回车可保留原配置。 |
 | `8` 查看当前反向代理配置 | 列出并查看当前受管理站点配置。 |
@@ -100,7 +105,7 @@ export CADDYCTL_SOURCE_URL="https://example.com/path/caddyctl.sh"
 | `10` 校验并重载 Caddy | 先校验配置，校验通过后重载 Caddy。 |
 | `11` 查看 Caddy 端口监听与 Docker 映射 | 显示 Caddy 监听端口，以及 Docker 公开的端口映射。 |
 | `12` 检测 Caddy 后端服务监听与连通性 | 自动或手动检查后端服务的监听状态和 HTTP/HTTPS 连通性。 |
-| `13` 查看 Caddy 服务日志 | 查看 systemd 中的 Caddy 服务日志。 |
+| `13` 查看 Caddy 服务日志 | 查看 Caddy 在 systemd 日志或 OpenRC 默认日志文件中的输出。 |
 | `14` 卸载 Caddy 或 CaddyCtl | 进入卸载子菜单。选项 `1`、`2` 保留配置；选项 `3` 会删除全部配置和证书。 |
 | `15` 443 端口复用 | 打开二级管理菜单，独立配置面板映射和 Reality SNI 映射，支持多个 Reality 后端、Realm 中转、修改面板后端、校验应用或关闭复用。 |
 | `0` 退出 | 退出管理菜单。 |
@@ -138,6 +143,7 @@ export CADDYCTL_SOURCE_URL="https://example.com/path/caddyctl.sh"
 
 此助手会识别 Docker、systemd 和部分已知服务类型。不会猜测或修改未知应用的启动命令；
 对于通用 systemd 服务，只能在管理员确认配置文件与旧监听地址后进行受控替换。
+在 Alpine 上可使用监听检查和 Docker 向导。Kopia 的 systemd 接管和通用 systemd 配置调整适用于 systemd 环境。
 
 | 场景 | 选项 | 作用 |
 | --- | --- | --- |
@@ -188,6 +194,8 @@ export CADDYCTL_SOURCE_URL="https://example.com/path/caddyctl.sh"
 
 如需固定插件版本或使用镜像，可设置 `CADDYCTL_L4_PLUGIN_VERSION` 和 `CADDYCTL_L4_PREBUILT_URL`；下载地址需要兼容 Caddy 下载 API 的 `os`、`arch` 和 `p` 查询参数。
 
+Alpine 启用复用后由 OpenRC 服务 `caddy.caddyctl-l4` 运行自定义二进制，关闭复用后切回 `caddy`。菜单会随服务切换迁移 OpenRC 运行级别。
+
 ```text
 面板域名:443 -> caddy-l4（Caddy 终止 TLS） -> http://127.0.0.1:20534
 reality-a.example:443 -> caddy-l4（保持原始 TLS） -> 127.0.0.1:15443
@@ -198,7 +206,7 @@ reality-b.example:443 -> caddy-l4（保持原始 TLS） -> 127.0.0.1:25443
 入站端口。面板域名和所有 Reality `serverName` 必须不同，Reality 的 SNI 之间也不能重复；相同 SNI 无法区分多个后端。Xray 入站建议只监听 `127.0.0.1`。
 启用前请确保公网 TCP 443 未被其他服务占用。Caddy 自定义构建后，后续 Caddy 更新也应通过
 CaddyCtl 执行，并检查 `caddyctl` 日志。证书申请可继续使用 80 端口 HTTP-01，或改用 DNS-01；
-如果使用 TLS-ALPN-01，需要额外配置 Layer4 放行 ACME 流量。仅 Reality 模式下不创建面板站点，适合入口机使用 Realm：将 Reality 映射后端填写为 Realm 在本机监听的地址和端口，由 Realm 再转发到远端 Xray。Realm 或 Xray 后端不能再直接占用公网 443。
+如果使用 TLS-ALPN-01，需要额外配置 Layer4 放行 ACME 流量。仅 Reality 模式需要已有的 Caddy HTTPS 站点提供 TCP 443 监听。将 Reality 映射后端填写为 Realm 在本机监听的地址和端口，由 Realm 再转发到远端 Xray。Realm 或 Xray 后端不能再直接占用公网 443。
 
 ## Docker 后端建议
 
@@ -226,7 +234,7 @@ Nginx Proxy Manager，请优先使用共享网络，而不是把应用端口开�
 
 ## 配置权限与启动故障
 
-安装、更新、重载及应用 443 复用配置前，脚本会读取 systemd 中的 Caddy 服务用户和用户组，
+安装、更新、重载及应用 443 复用配置前，脚本会读取 systemd 的 Caddy 服务用户和用户组，或使用 Alpine 软件包的 `caddy:caddy`，
 确保 `/etc/caddy`、`/etc/caddy/sites` 由 root 管理且服务组可进入，主配置对服务组可读，
 并创建归服务用户所有的 `/var/lib/caddy` 数据目录。替换主配置时保留属主和权限；
 复用状态文件仍只允许 root 读取，不会递归修改证书文件权限。
