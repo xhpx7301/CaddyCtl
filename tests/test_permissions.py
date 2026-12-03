@@ -33,8 +33,8 @@ class CaddyPermissionsTest(unittest.TestCase):
         }
         for name, relative in paths.items():
             source = re.sub(
-                rf'^readonly {name}=.*$',
-                f'readonly {name}="{self.sandbox / relative}"',
+                rf'^([ \t]*)readonly {name}=.*$',
+                rf'\g<1>readonly {name}="{self.sandbox / relative}"',
                 source,
                 flags=re.MULTILINE,
             )
@@ -135,7 +135,10 @@ chmod 0600 "$CADDY_L4_STATE_FILE"
 cp -a "$CADDY_L4_STATE_FILE" "$CADDY_CONFIG_DIR/state.original"
 cp -a "$CADDYFILE" "$CADDY_CONFIG_DIR/config.original"
 confirm_action() { return 0; }
-install_caddy_l4_binary() { return 0; }
+install_caddy_l4_binary() {
+  printf '#!/bin/sh\\necho caddy.listeners.layer4\\n' >"$CADDY_L4_BINARY"
+  chmod +x "$CADDY_L4_BINARY"
+}
 caddy_runtime_binary() { echo "$REAL_CADDY"; }
 ''' + ('''
 cat >"$SITES_DIR/panel.example.caddy.caddyctl-disabled" <<'EOF'
@@ -179,7 +182,7 @@ printf 'P\\tpanel.example\\t127.0.0.1\\t20534\\nR\\treality.example\\t127.0.0.1\
 chmod 0600 "$CADDY_L4_STATE_FILE"
 service_value() { echo inactive; }
 output="$(caddy_l4_menu <<<0)"
-[[ "$output" == *'443 复用：未启用 | Caddy：未运行'* ]]
+[[ "$output" == *'443 复用：未启用（配置已保存） | Caddy：未运行'* ]]
 [[ "$output" == *'已保存配置（当前未使用）'* ]]
 [[ "$output" == *'使用已保存配置重新启用'* ]]
 [[ "$output" == *'https://panel.example -> http://127.0.0.1:20534'* ]]
