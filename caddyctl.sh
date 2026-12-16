@@ -768,7 +768,7 @@ state_has_reality() {
 
 write_caddy_l4_block() {
   local panel_domain="${1:-}" panel_backend="${2:-}"
-  local existing temp_file reality_sni reality_host reality_port route_name route_index=0 panel_host panel_port
+  local existing temp_file reality_sni reality_host reality_port reality_proxy route_name route_index=0 panel_host panel_port
 
   [[ -f "$CADDYFILE" ]] || { initialize_caddyfile || return 1; }
   if [[ -z "$panel_domain" || -z "$panel_backend" ]]; then
@@ -817,15 +817,25 @@ EOF
                 }
 EOF
   fi
-  while IFS=$'\t' read -r reality_sni reality_host reality_port; do
+  while IFS=$'\t' read -r reality_sni reality_host reality_port reality_proxy; do
     [[ -n "$reality_sni" ]] || continue
+    if [[ -n "$reality_proxy" && ( "$reality_proxy" != v2 || ( "$reality_host" != 127.0.0.1 && "$reality_host" != ::1 ) ) ]]; then
+      rm -f -- "$existing" "$temp_file"
+      error 'PROXY protocol v2 仅支持 127.0.0.1 或 ::1 后端。'
+      return 1
+    fi
     ((route_index+=1))
     route_name="caddyctl_reality_${route_index}"
     printf '\n                @%s tls sni %s\n' "$route_name" "$reality_sni" >>"$temp_file"
     printf '                route @%s {\n' "$route_name" >>"$temp_file"
-    printf '                    proxy tcp/%s:%s\n' "$(format_upstream_host "$reality_host")" "$reality_port" >>"$temp_file"
+    if [[ "$reality_proxy" == v2 ]]; then
+      printf '                    proxy tcp/%s:%s {\n                        proxy_protocol v2\n                    }\n' \
+        "$(format_upstream_host "$reality_host")" "$reality_port" >>"$temp_file"
+    else
+      printf '                    proxy tcp/%s:%s\n' "$(format_upstream_host "$reality_host")" "$reality_port" >>"$temp_file"
+    fi
     printf '                }\n' >>"$temp_file"
-  done < <(awk -F '\t' '$1 == "R" {print $2 "\t" $3 "\t" $4}' "$CADDY_L4_STATE_FILE" 2>/dev/null)
+  done < <(awk -F '\t' '$1 == "R" {print $2 "\t" $3 "\t" $4 "\t" $5}' "$CADDY_L4_STATE_FILE" 2>/dev/null)
   cat >>"$temp_file" <<EOF
             }
             tls
@@ -971,7 +981,7 @@ apply_caddy_l4_state() {
 }
 
 print_caddy_l4_state() {
-  local type name host port count
+  local type name host port proxy count
   if [[ ! -r "$CADDY_L4_STATE_FILE" ]]; then
     warn "未找到复用状态文件，请检查 $CADDY_L4_STATE_FILE。"
     return 1
@@ -986,9 +996,9 @@ print_caddy_l4_state() {
   fi
   count="$(awk -F '\t' '$1 == "R" {n++} END {print n+0}' "$CADDY_L4_STATE_FILE")"
   printf '\nReality SNI 映射（%s 个，公网 TCP 443）：\n' "$count"
-  while IFS=$'\t' read -r type name host port; do
+  while IFS=$'\t' read -r type name host port proxy; do
     [[ "$type" == R ]] || continue
-    printf '  - %s -> %s:%s\n' "$name" "$(format_upstream_host "$host")" "$port"
+    printf '  - %s -> %s:%s%s\n' "$name" "$(format_upstream_host "$host")" "$port" "${proxy:+ (PROXY protocol $proxy)}"
   done <"$CADDY_L4_STATE_FILE"
   if ((count == 0)); then
     printf '  暂无映射，可在“管理 Reality 映射”中添加。\n'
@@ -1066,7 +1076,7 @@ manage_caddy_l4_reality() {
 }
 
 edit_caddy_l4_reality() {
-  local action="$1" sni host port tmp existing_type existing_sni existing_host existing_port choice index=0 state_backup
+  local action="$1" sni host port tmp existing_type existing_sni existing_host existing_port existing_proxy choice index=0 state_backup
   local -a rows=()
   [[ -f "$CADDY_L4_STATE_FILE" ]] || { error "请先初始化 443 端口复用。"; return 1; }
   printf '\n'
@@ -1093,7 +1103,7 @@ edit_caddy_l4_reality() {
       ;;
     2|3)
       [[ "$action" == 2 ]] && printf '选择要修改的映射：\n' || printf '选择要删除的映射：\n'
-      while IFS=$'\t' read -r existing_type existing_sni existing_host existing_port; do
+      while IFS=$'\t' read -r existing_type existing_sni existing_host existing_port existing_proxy; do
         [[ "$existing_type" == R ]] || continue
         ((index+=1)); rows+=("$existing_sni|$existing_host|$existing_port")
         printf '  [%d] %s -> %s:%s\n' "$index" "$existing_sni" "$(format_upstream_host "$existing_host")" "$existing_port"

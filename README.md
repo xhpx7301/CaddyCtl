@@ -179,6 +179,8 @@ export CADDYCTL_SOURCE_URL="https://example.com/path/caddyctl.sh"
 二级菜单顶部显示复用是否启用和 Caddy 服务状态，面板入口、Reality 映射列表与操作菜单分区展示。
 映射概览使用项目符号，只有修改或删除时才显示可选编号；输入 `0` 可取消选择。
 进入“管理 Reality 映射”后可以连续添加、修改、删除，操作完成后返回该映射菜单。
+
+单条 Reality 映射可在 `/etc/caddy/caddyctl-layer4.tsv` 的 `R` 行末追加以 Tab 分隔的第五列 `v2`，随后使用“校验并应用配置”启用 PROXY protocol。后端须为 `127.0.0.1` 或 `::1`，对应的 Xray TCP 入站须启用 `acceptProxyProtocol`。两端应协调切换，普通 TCP 直连应保留在独立入站。
 各级菜单的 `0` 返回上一级，返回时无需额外按 Enter；修改面板时直接回车保留当前字段。
 
 面板 SNI 的 Layer4 TLS 连接策略固定协商 HTTP/1.1。3x-ui 面板后端通常只提供 HTTP/1.1，
