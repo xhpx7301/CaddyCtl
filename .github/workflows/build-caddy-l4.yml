@@ -49,7 +49,7 @@ jobs:
           if [[ -n "$INPUT_CADDY_VERSION" ]]; then
             CADDY_VER="$INPUT_CADDY_VERSION"
           else
-            CADDY_VER="$(curl -fsSL https://api.github.com/repos/caddyserver/caddy/releases/latest | jq -r '.tag_name')"
+            CADDY_VER="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" https://api.github.com/repos/caddyserver/caddy/releases/latest | jq -r '.tag_name')"
           fi
           [[ "$CADDY_VER" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]] || { echo "Invalid Caddy version: $CADDY_VER" >&2; exit 1; }
           TAG="caddy-l4-${CADDY_VER}"
@@ -72,13 +72,18 @@ jobs:
           go-version: stable
           cache: true
 
-      - name: Install xcaddy and qemu-user-static
+      - name: Install xcaddy and qemu-user
         if: steps.resolve.outputs.should_build == 'true'
         run: |
           set -euo pipefail
           go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends qemu-user-static file
+          sudo apt-get install -y -qq --no-install-recommends file
+          if ! command -v qemu-aarch64-static >/dev/null 2>&1 && ! command -v qemu-aarch64 >/dev/null 2>&1; then
+            sudo apt-get install -y -qq --no-install-recommends qemu-user || \
+              sudo apt-get install -y -qq --no-install-recommends qemu-user-static
+          fi
+          command -v qemu-aarch64-static || command -v qemu-aarch64
 
       - name: Build static linux/amd64 and linux/arm64 binaries
         if: steps.resolve.outputs.should_build == 'true'
@@ -114,11 +119,12 @@ jobs:
           ./dist/caddy-l4-linux-amd64 list-modules | grep -F 'caddy.listeners.layer4'
           ./dist/caddy-l4-linux-amd64 list-modules | grep -F 'dns.providers.cloudflare'
 
-          echo "=== Verify linux/arm64 via qemu-aarch64-static ==="
+          echo "=== Verify linux/arm64 via qemu-aarch64 ==="
           file dist/caddy-l4-linux-arm64 | grep -qiE 'ARM aarch64.*statically linked'
-          qemu-aarch64-static ./dist/caddy-l4-linux-arm64 version
-          qemu-aarch64-static ./dist/caddy-l4-linux-arm64 list-modules | grep -F 'caddy.listeners.layer4'
-          qemu-aarch64-static ./dist/caddy-l4-linux-arm64 list-modules | grep -F 'dns.providers.cloudflare'
+          QEMU_AARCH64="$(command -v qemu-aarch64-static || command -v qemu-aarch64)"
+          "$QEMU_AARCH64" ./dist/caddy-l4-linux-arm64 version
+          "$QEMU_AARCH64" ./dist/caddy-l4-linux-arm64 list-modules | grep -F 'caddy.listeners.layer4'
+          "$QEMU_AARCH64" ./dist/caddy-l4-linux-arm64 list-modules | grep -F 'dns.providers.cloudflare'
 
           (
             cd dist
