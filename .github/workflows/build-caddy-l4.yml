@@ -1,0 +1,184 @@
+name: Build Prebuilt caddy-l4 Binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      caddy_version:
+        description: "Caddy version tag (leave empty for latest official release)"
+        required: false
+        default: ""
+      l4_version:
+        description: "github.com/mholt/caddy-l4 version (leave empty for latest)"
+        required: false
+        default: ""
+      cf_dns_version:
+        description: "github.com/caddy-dns/cloudflare version (leave empty for latest)"
+        required: false
+        default: ""
+      force_publish:
+        description: "Force rebuild and republish even if latest Caddy version matches existing release"
+        type: boolean
+        required: false
+        default: false
+  schedule:
+    # Weekly Sunday 21:00 UTC (Monday 05:00 Asia/Shanghai)
+    - cron: "0 21 * * 0"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-caddy-l4
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve target Caddy version
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_CADDY_VERSION: ${{ inputs.caddy_version }}
+          FORCE_PUBLISH: ${{ inputs.force_publish }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_CADDY_VERSION" ]]; then
+            CADDY_VER="$INPUT_CADDY_VERSION"
+          else
+            CADDY_VER="$(curl -fsSL https://api.github.com/repos/caddyserver/caddy/releases/latest | jq -r '.tag_name')"
+          fi
+          [[ "$CADDY_VER" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]] || { echo "Invalid Caddy version: $CADDY_VER" >&2; exit 1; }
+          TAG="caddy-l4-${CADDY_VER}"
+
+          SHOULD_BUILD="true"
+          if [[ "${GITHUB_EVENT_NAME}" == "schedule" && "${FORCE_PUBLISH}" != "true" ]]; then
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              echo "Release ${TAG} already exists; skipping scheduled rebuild."
+              SHOULD_BUILD="false"
+            fi
+          fi
+          echo "caddy_version=${CADDY_VER}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Go
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: true
+
+      - name: Install xcaddy and qemu-user-static
+        if: steps.resolve.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-user-static file
+
+      - name: Build static linux/amd64 and linux/arm64 binaries
+        if: steps.resolve.outputs.should_build == 'true'
+        env:
+          CADDY_VER: ${{ steps.resolve.outputs.caddy_version }}
+          L4_VER: ${{ inputs.l4_version }}
+          CF_VER: ${{ inputs.cf_dns_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          L4_MOD="github.com/mholt/caddy-l4${L4_VER:+@${L4_VER}}"
+          CF_MOD="github.com/caddy-dns/cloudflare${CF_VER:+@${CF_VER}}"
+
+          for ARCH in amd64 arm64; do
+            OUT="dist/caddy-l4-linux-${ARCH}"
+            echo "=== Building ${OUT} (Caddy ${CADDY_VER}, ${L4_MOD}, ${CF_MOD}) ==="
+            GOOS=linux GOARCH="${ARCH}" CGO_ENABLED=0 \
+              xcaddy build "${CADDY_VER}" \
+              --with "${L4_MOD}" \
+              --with "${CF_MOD}" \
+              --output "${OUT}"
+            chmod 0755 "${OUT}"
+            file "${OUT}"
+          done
+
+      - name: Verify built binaries and required modules
+        if: steps.resolve.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          echo "=== Verify linux/amd64 ==="
+          file dist/caddy-l4-linux-amd64 | grep -qiE 'x86-64.*statically linked'
+          ./dist/caddy-l4-linux-amd64 version
+          ./dist/caddy-l4-linux-amd64 list-modules | grep -F 'caddy.listeners.layer4'
+          ./dist/caddy-l4-linux-amd64 list-modules | grep -F 'dns.providers.cloudflare'
+
+          echo "=== Verify linux/arm64 via qemu-aarch64-static ==="
+          file dist/caddy-l4-linux-arm64 | grep -qiE 'ARM aarch64.*statically linked'
+          qemu-aarch64-static ./dist/caddy-l4-linux-arm64 version
+          qemu-aarch64-static ./dist/caddy-l4-linux-arm64 list-modules | grep -F 'caddy.listeners.layer4'
+          qemu-aarch64-static ./dist/caddy-l4-linux-arm64 list-modules | grep -F 'dns.providers.cloudflare'
+
+          (
+            cd dist
+            sha256sum caddy-l4-linux-amd64 caddy-l4-linux-arm64 > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+          CADDY_ACTUAL="$(./dist/caddy-l4-linux-amd64 version | awk '{print $1}')"
+          GO_ACTUAL="$(go version | awk '{print $3}')"
+          jq -n \
+            --arg caddy_version "$CADDY_ACTUAL" \
+            --arg go_version "$GO_ACTUAL" \
+            --arg built_at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+            --argjson modules '["github.com/mholt/caddy-l4","github.com/caddy-dns/cloudflare"]' \
+            '{caddy_version: $caddy_version, go_version: $go_version, cgo_enabled: false, built_at: $built_at, modules: $modules}' \
+            > dist/build-info.json
+          cat dist/build-info.json
+
+      - name: Publish versioned and rolling GitHub Releases
+        if: steps.resolve.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CADDY_VER: ${{ steps.resolve.outputs.caddy_version }}
+          RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="$(mktemp)"
+          {
+            echo "Prebuilt static Linux binaries (\`CGO_ENABLED=0\`, compatible with Debian/Ubuntu/RHEL/Alpine) for **CaddyCtl**."
+            echo ""
+            echo "- **Caddy**: \`${CADDY_VER}\`"
+            echo "- **Included modules**:"
+            echo "  - \`github.com/mholt/caddy-l4\` (Layer 4 SNI multiplexing & PROXY protocol)"
+            echo "  - \`github.com/caddy-dns/cloudflare\` (Cloudflare DNS-01 ACME / wildcard certificates)"
+            echo "- **Architectures**: \`linux/amd64\`, \`linux/arm64\`"
+            echo ""
+            echo '```text'
+            cat dist/SHA256SUMS
+            echo '```'
+          } > "$NOTES_FILE"
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/caddy-l4-linux-amd64 dist/caddy-l4-linux-arm64 dist/SHA256SUMS dist/build-info.json --clobber
+            gh release edit "$RELEASE_TAG" --title "Prebuilt caddy-l4 ${CADDY_VER}" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$RELEASE_TAG" dist/caddy-l4-linux-amd64 dist/caddy-l4-linux-arm64 dist/SHA256SUMS dist/build-info.json \
+              --title "Prebuilt caddy-l4 ${CADDY_VER}" \
+              --notes-file "$NOTES_FILE"
+          fi
+
+          # Update rolling caddy-l4-latest tag to the same verified commit & artifacts
+          git tag -f caddy-l4-latest
+          git push -f origin refs/tags/caddy-l4-latest
+          if gh release view caddy-l4-latest >/dev/null 2>&1; then
+            gh release upload caddy-l4-latest dist/caddy-l4-linux-amd64 dist/caddy-l4-linux-arm64 dist/SHA256SUMS dist/build-info.json --clobber
+            gh release edit caddy-l4-latest --title "Prebuilt caddy-l4 (latest: ${CADDY_VER})" --notes-file "$NOTES_FILE" --latest
+          else
+            gh release create caddy-l4-latest dist/caddy-l4-linux-amd64 dist/caddy-l4-linux-arm64 dist/SHA256SUMS dist/build-info.json \
+              --title "Prebuilt caddy-l4 (latest: ${CADDY_VER})" \
+              --notes-file "$NOTES_FILE" \
+              --latest
+          fi
+          rm -f "$NOTES_FILE"

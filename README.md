@@ -172,8 +172,14 @@ export CADDYCTL_SOURCE_URL="https://example.com/path/caddyctl.sh"
 ## 443 端口复用（3x-ui HTTP 面板 + VLESS Reality）
 
 如果 3x-ui 面板本身只提供 HTTP，而同一台服务器还要让 VLESS Reality 使用公网 TCP 443，
-可以在主菜单选择 `15`，再选择初始化。初始化时可选择“面板映射 + Reality 映射”、“仅 Reality 映射”或“仅面板映射”。向导会优先从 Caddy 官方下载 API 下载当前 Linux 架构的预编译 Caddy，并验证其中包含
-`github.com/mholt/caddy-l4`；如果接口返回普通 Caddy，会自动尝试其他插件参数格式。只有预编译文件不可用时才会回退到 Go 构建。随后生成按 SNI
+可以在主菜单选择 `15`，再选择初始化。初始化时可选择“面板映射 + Reality 映射”、“仅 Reality 映射”或“仅面板映射”。
+
+预编译 `caddy-l4` 采用**三级自动获取策略**（0 本机编译开销，Debian/Ubuntu/RHEL/Alpine 通用 `CGO_ENABLED=0` 静态二进制）：
+1. **优先从本仓库 GitHub Releases（`caddy-l4-latest`）下载**经 GitHub Actions 预编译并通过 `list-modules` 自检的 `linux/amd64` 或 `linux/arm64` 静态二进制，并强制校验 `SHA256SUMS`（内置 `github.com/mholt/caddy-l4` 与 `github.com/caddy-dns/cloudflare`，支持通过环境变量 `CADDYCTL_L4_RELEASE_BASE` 指定自建镜像/加速前缀）；
+2. 若 Release 暂不可用或为其他架构，自动回退到 Caddy 官方下载 API（`caddyserver.com/api/download`）；
+3. 仅当上述预编译方案均不可用时，才会回退到本机 Go 构建。
+
+已启用复用的节点可在 443 复用二级菜单中选择 `6. 更新预编译 caddy-l4 二进制` 一键平滑升级（校验配置或重启失败自动回滚）。随后生成按 SNI
 分流的 Layer4 listener wrapper。后续可在二级菜单中查看、添加、修改或删除 Reality 映射，或者添加/修改面板域名及 HTTP 后端；面板和 Reality 映射彼此独立，每个 SNI 对应一个后端地址和端口。面板域名的 TLS 会在 Caddy 中终止，再以普通 HTTP 访问 3x-ui，例如：
 
 二级菜单顶部显示复用是否启用和 Caddy 服务状态，面板入口、Reality 映射列表与操作菜单分区展示。

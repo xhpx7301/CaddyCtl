@@ -29,6 +29,7 @@ class CaddyPermissionsTest(unittest.TestCase):
             "CADDY_L4_STATE_FILE": "etc/state.tsv",
             "CADDY_L4_SERVICE_DROPIN": "service/l4.conf",
             "CADDY_L4_BINARY": "caddy-l4",
+            "CADDY_L4_CACHE_BINARY": "cache/caddy-l4",
             "REAL_CADDY": "check-runtime",
         }
         for name, relative in paths.items():
@@ -222,6 +223,45 @@ disable_caddy_l4
 [[ ! -f "$SITES_DIR/panel.example.caddy" ]]
 ''') + '''
 [[ "$(stat -c '%U:%G:%a' "$CADDYFILE")" == root:nogroup:640 ]]
+''')
+
+
+    def test_github_release_prebuilt_verifies_sha256_and_rejects_tampering(self):
+        self.run_shell('''
+mock_dir="$CADDY_CONFIG_DIR/../mock-release"
+mkdir -p "$mock_dir"
+cat >"$mock_dir/caddy-l4-linux-amd64" <<'EOF'
+#!/bin/sh
+if [ "$1" = "list-modules" ]; then
+  echo "caddy.listeners.layer4"
+  echo "dns.providers.cloudflare"
+fi
+if [ "$1" = "version" ]; then
+  echo "v2.11.7"
+fi
+EOF
+chmod 0755 "$mock_dir/caddy-l4-linux-amd64"
+(cd "$mock_dir" && sha256sum caddy-l4-linux-amd64 > SHA256SUMS)
+
+download_url_to_file() {
+  local url="$1" dest="$2" name
+  name="${url##*/}"
+  cp -f "$mock_dir/$name" "$dest"
+}
+
+install_caddy_l4_github_release amd64 "$CADDY_CONFIG_DIR/.."
+[[ -x "$CADDY_L4_BINARY" ]]
+[[ -x "$CADDY_L4_CACHE_BINARY" ]]
+caddy_l4_binary_has_listener_module "$CADDY_L4_BINARY"
+caddy_l4_binary_has_cloudflare_dns "$CADDY_L4_BINARY"
+
+# Tamper SHA256SUMS and confirm installer refuses tampered binary
+echo "0000000000000000000000000000000000000000000000000000000000000000  caddy-l4-linux-amd64" >"$mock_dir/SHA256SUMS"
+rm -f "$CADDY_L4_BINARY" "$CADDY_L4_CACHE_BINARY"
+if install_caddy_l4_github_release amd64 "$CADDY_CONFIG_DIR/.."; then
+  exit 1
+fi
+[[ ! -e "$CADDY_L4_BINARY" ]]
 ''')
 
 

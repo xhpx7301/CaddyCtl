@@ -7,7 +7,7 @@
 set -uo pipefail
 
 readonly PROJECT_NAME="CaddyCtl"
-readonly MANAGER_VERSION="3.3.68"
+readonly MANAGER_VERSION="3.3.69"
 readonly MANAGER_SOURCE_URL="${CADDYCTL_SOURCE_URL:-https://raw.githubusercontent.com/xhpx7301/CaddyCtl/main/caddyctl.sh}"
 if [[ -f /etc/alpine-release ]]; then
   readonly CADDY_SERVICE_MANAGER=openrc
@@ -44,6 +44,7 @@ readonly CADDY_L4_PREBUILT_MIN_FREE_KB=131072
 readonly CADDY_L4_PLUGIN_VERSION="${CADDYCTL_L4_PLUGIN_VERSION:-v0.1.2}"
 readonly CADDY_L4_GO_VERSION="${CADDYCTL_GO_VERSION:-1.26.0}"
 readonly CADDY_L4_MIN_GO_MINOR=26
+readonly CADDY_L4_RELEASE_BASE="${CADDYCTL_L4_RELEASE_BASE:-https://github.com/xhpx7301/CaddyCtl/releases/download/caddy-l4-latest}"
 readonly CADDY_L4_PREBUILT_URL="${CADDYCTL_L4_PREBUILT_URL:-https://caddyserver.com/api/download}"
 readonly CADDY_GITHUB_API="https://api.github.com/repos/caddyserver/caddy/releases/latest"
 readonly CADDY_GITHUB_RELEASE="https://github.com/caddyserver/caddy/releases/download"
@@ -112,6 +113,28 @@ caddy_l4_binary_has_listener_module() {
   # causing Caddy to receive SIGPIPE and making a valid binary look invalid.
   [[ -x "$binary" ]] \
     && "$binary" list-modules 2>/dev/null | grep -F 'caddy.listeners.layer4' >/dev/null
+}
+
+caddy_l4_binary_has_cloudflare_dns() {
+  local binary="$1"
+  [[ -x "$binary" ]] \
+    && "$binary" list-modules 2>/dev/null | grep -F 'dns.providers.cloudflare' >/dev/null
+}
+
+verify_caddy_l4_sha256() {
+  local file_path="$1" sums_file="$2" asset_name="$3" expected actual
+  [[ -f "$file_path" && -f "$sums_file" ]] || return 1
+  expected="$(awk -v name="$asset_name" '$2 == name || $2 == ("*" name) { print tolower($1); exit }' "$sums_file")"
+  [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || return 1
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$file_path" | awk '{print tolower($1)}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$file_path" | awk '{print tolower($1)}')"
+  else
+    warn "未找到 sha256sum / shasum，无法校验预编译二进制哈希。"
+    return 1
+  fi
+  [[ "$actual" == "$expected" ]]
 }
 
 caddy_l4_cache_binary() {
@@ -254,6 +277,51 @@ caddy_l4_prebuilt_url() {
     "$CADDY_L4_PREBUILT_URL" "$separator" "$architecture" "$plugin_query"
 }
 
+install_caddy_l4_github_release() {
+  local architecture="$1" build_parent="$2"
+  local release_base="${CADDY_L4_RELEASE_BASE%/}" asset_name download_dir temp_binary sums_file binary_url sums_url extra_note=""
+
+  [[ -n "$release_base" ]] || return 1
+  case "$architecture" in
+    amd64|arm64) ;;
+    *) return 1 ;;
+  esac
+
+  asset_name="caddy-l4-linux-${architecture}"
+  binary_url="${release_base}/${asset_name}"
+  sums_url="${release_base}/SHA256SUMS"
+  download_dir="$(mktemp -d "${build_parent}/caddyctl-l4-release.XXXXXX")" || return 1
+  temp_binary="${download_dir}/${asset_name}"
+  sums_file="${download_dir}/SHA256SUMS"
+
+  info "正在从 CaddyCtl GitHub Release 下载预编译 caddy-l4（${architecture}）..."
+  if download_url_to_file "$binary_url" "$temp_binary" && download_url_to_file "$sums_url" "$sums_file"; then
+    if ! verify_caddy_l4_sha256 "$temp_binary" "$sums_file" "$asset_name"; then
+      warn "GitHub Release 预编译 caddy-l4 SHA-256 校验失败，已丢弃文件并回退其他来源。"
+      rm -rf -- "$download_dir"
+      return 1
+    fi
+    chmod 0755 "$temp_binary"
+    if caddy_l4_binary_has_listener_module "$temp_binary"; then
+      if caddy_l4_binary_has_cloudflare_dns "$temp_binary"; then
+        extra_note="（含 layer4 与 cloudflare DNS 插件）"
+      fi
+      if install_caddy_l4_artifact "$temp_binary"; then
+        rm -rf -- "$download_dir"
+        success "已通过 SHA-256 校验并安装预编译 caddy-l4${extra_note}。"
+        return 0
+      fi
+      error "预编译 caddy-l4 安装失败。"
+    else
+      warn "GitHub Release 下载的文件未包含 layer4 模块，准备回退官方在线编译源。"
+    fi
+  else
+    warn "CaddyCtl GitHub Release 预编译包暂不可用，准备回退官方在线编译源。"
+  fi
+  rm -rf -- "$download_dir"
+  return 1
+}
+
 install_caddy_l4_prebuilt() {
   local architecture build_parent download_dir temp_binary download_url free plugin_version
   local -a plugin_versions=("$CADDY_L4_PLUGIN_VERSION" "" "master")
@@ -274,6 +342,10 @@ install_caddy_l4_prebuilt() {
   if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
     warn "未找到 curl 或 wget，准备使用 Go 构建。"
     return 1
+  fi
+
+  if install_caddy_l4_github_release "$architecture" "$build_parent"; then
+    return 0
   fi
 
   for plugin_version in "${plugin_versions[@]}"; do
@@ -1613,6 +1685,41 @@ delete_caddy_l4_config() {
   success "443 复用配置已删除，当前恢复为未配置状态。"
 }
 
+update_caddy_l4_binary() {
+  local backup_bin="" before_ver after_ver
+  before_ver="$("$CADDY_L4_BINARY" version 2>/dev/null | awk '{print $1}' || true)"
+  if [[ -x "$CADDY_L4_BINARY" ]]; then
+    backup_bin="$(mktemp "${CADDY_L4_BINARY}.rollback.XXXXXX")" || return 1
+    if ! cp -a -- "$CADDY_L4_BINARY" "$backup_bin"; then
+      rm -f -- "$backup_bin"
+      error "无法备份当前 caddy-l4 二进制，已取消更新。"
+      return 1
+    fi
+  fi
+
+  if ! install_caddy_l4_prebuilt; then
+    [[ -n "$backup_bin" ]] && rm -f -- "$backup_bin"
+    error "未获取到新的预编译 caddy-l4，保留当前运行版本。"
+    return 1
+  fi
+
+  if caddy_l4_config_present; then
+    if ! validate_caddy_config "$CADDY_L4_BINARY" || ! caddy_service restart; then
+      error "新版 caddy-l4 校验或重启失败，正在自动回滚..."
+      if [[ -n "$backup_bin" && -x "$backup_bin" ]]; then
+        mv -f -- "$backup_bin" "$CADDY_L4_BINARY"
+        caddy_l4_cache_binary "$CADDY_L4_BINARY" >/dev/null 2>&1 || true
+        caddy_service restart >/dev/null 2>&1 || true
+      fi
+      return 1
+    fi
+  fi
+
+  [[ -n "$backup_bin" ]] && rm -f -- "$backup_bin"
+  after_ver="$("$CADDY_L4_BINARY" version 2>/dev/null | awk '{print $1}' || true)"
+  success "caddy-l4 更新完成（${before_ver:-无} -> ${after_ver:-未知}）。"
+}
+
 caddy_l4_menu() {
   local choice
   while true; do
@@ -1630,17 +1737,19 @@ caddy_l4_menu() {
       printf '  3. 校验并应用当前配置\n'
       printf '  4. 关闭 443 端口复用（保留配置）\n'
       printf '  5. 删除 443 复用配置\n'
+      printf '  6. 更新预编译 caddy-l4 二进制\n'
       printf '  0. 返回主菜单\n'
       printf '%s--------------------------------------------%s\n' "$BLUE" "$RESET"
-      read -r -p '请选择操作 [0-5]：' choice || return 0
+      read -r -p '请选择操作 [0-6]：' choice || return 0
       case "$choice" in
         1) manage_caddy_l4_reality ;;
         2) if state_has_panel; then edit_caddy_l4_panel; else add_caddy_l4_panel; fi; pause_menu '443 端口复用菜单' ;;
         3) apply_caddy_l4_state; pause_menu '443 端口复用菜单' ;;
         4) disable_caddy_l4; pause_menu '443 端口复用菜单' ;;
         5) delete_caddy_l4_config; pause_menu '443 端口复用菜单' ;;
+        6) update_caddy_l4_binary; pause_menu '443 端口复用菜单' ;;
         0) return 0 ;;
-        *) error '无效选项，请输入 0-5。'; pause_menu '443 端口复用菜单' ;;
+        *) error '无效选项，请输入 0-6。'; pause_menu '443 端口复用菜单' ;;
       esac
     else
       if [[ -f "$CADDY_L4_STATE_FILE" ]]; then
