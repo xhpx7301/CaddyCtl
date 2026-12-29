@@ -7,7 +7,7 @@
 set -uo pipefail
 
 readonly PROJECT_NAME="CaddyCtl"
-readonly MANAGER_VERSION="3.3.69"
+readonly MANAGER_VERSION="3.3.70"
 readonly MANAGER_SOURCE_URL="${CADDYCTL_SOURCE_URL:-https://raw.githubusercontent.com/xhpx7301/CaddyCtl/main/caddyctl.sh}"
 if [[ -f /etc/alpine-release ]]; then
   readonly CADDY_SERVICE_MANAGER=openrc
@@ -88,9 +88,11 @@ manager_source() {
 
 show_command_usage() {
   printf '%s\n' "$PROJECT_NAME 是 Caddy 的管理菜单。"
-  printf '%s\n' "用法：caddyctl [listen|--listen|--install]"
-  printf '%s\n' "  listen/--listen  直接打开本机服务端口监听助手"
-  printf '%s\n' "  --install  直接安装 Caddy 并打开管理菜单"
+  printf '%s\n' "用法：caddyctl [listen|--listen|--install|--install-manager|-h|--help]"
+  printf '%s\n' "  listen/--listen    直接打开本机服务端口监听助手"
+  printf '%s\n' "  --install          直接安装 Caddy 并打开管理菜单"
+  printf '%s\n' "  --install-manager  安装或修复 caddyctl/pl 命令入口并打开管理菜单"
+  printf '%s\n' "  -h/--help          显示本帮助信息"
   printf '%s\n' "官方 Caddy CLI 保持不变，例如：caddy version"
 }
 
@@ -266,14 +268,14 @@ caddy_l4_arch() {
 }
 
 caddy_l4_prebuilt_url() {
-  local architecture="$1" plugin_version="${2:-$CADDY_L4_PLUGIN_VERSION}" separator='?' plugin_query
+  local architecture="$1" plugin_version="${2-$CADDY_L4_PLUGIN_VERSION}" separator='?' plugin_query
   [[ "$CADDY_L4_PREBUILT_URL" == *\?* ]] && separator='&'
   if [[ -n "$plugin_version" ]]; then
     plugin_query="github.com/mholt/caddy-l4%40${plugin_version}"
   else
     plugin_query='github.com/mholt/caddy-l4'
   fi
-  printf '%s%sos=linux&arch=%s&p=%s\n' \
+  printf '%s%sos=linux&arch=%s&p=%s&p=github.com/caddy-dns/cloudflare\n' \
     "$CADDY_L4_PREBUILT_URL" "$separator" "$architecture" "$plugin_query"
 }
 
@@ -471,9 +473,10 @@ timestamp() {
 
 backup_file() {
   local path="$1"
-  local label="${2:-$(basename "$path")}"
+  local label="${2:-}"
 
   [[ -e "$path" ]] || return 0
+  [[ -n "$label" ]] || label="$(basename "$path")"
   install -d -m 0750 "$BACKUP_DIR"
   cp -a -- "$path" "${BACKUP_DIR}/${label}.$(timestamp).bak"
 }
@@ -522,7 +525,7 @@ install_manager_command() {
 #!/usr/bin/env bash
 set -uo pipefail
 
-# CaddyCtl command wrapper
+# CaddyCtl command wrapper v2
 readonly MANAGER_SCRIPT="/usr/local/lib/caddyctl/caddyctl.sh"
 readonly COMMAND_NAME="${0##*/}"
 
@@ -534,9 +537,23 @@ if [[ "$COMMAND_NAME" == "pl" ]]; then
   set -- listen
 fi
 
-if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "--install" && "$1" != "listen" ) ]]; then
-  printf 'caddyctl 仅支持无参数、listen 或 --install。官方 CLI 请使用 caddy。\n' >&2
+if [[ $# -gt 1 ]]; then
+  printf 'caddyctl 仅支持无参数、listen/--listen、--install、--install-manager 或 -h/--help。官方 CLI 请使用 caddy。\n' >&2
   exit 2
+fi
+
+if [[ $# -eq 1 ]]; then
+  case "$1" in
+    -h|--help)
+      exec "$MANAGER_SCRIPT" "$1"
+      ;;
+    listen|--listen|--install|--install-manager)
+      ;;
+    *)
+      printf 'caddyctl 仅支持无参数、listen/--listen、--install、--install-manager 或 -h/--help。官方 CLI 请使用 caddy。\n' >&2
+      exit 2
+      ;;
+  esac
 fi
 
 if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
@@ -581,8 +598,7 @@ ensure_manager_commands() {
   source_path="$(manager_source)"
   [[ "$source_path" == "$MANAGER_SCRIPT" ]] || return 0
   if [[ -x "$MANAGER_COMMAND" ]] \
-      && grep -Fq '# CaddyCtl command wrapper' "$MANAGER_COMMAND" 2>/dev/null \
-      && grep -Fq '"$1" != "listen"' "$MANAGER_COMMAND" 2>/dev/null \
+      && grep -Fq '# CaddyCtl command wrapper v2' "$MANAGER_COMMAND" 2>/dev/null \
       && [[ -x "$LISTENER_COMMAND" ]] \
       && [[ "$LISTENER_COMMAND" -ef "$MANAGER_COMMAND" ]]; then
     return 0
@@ -609,20 +625,51 @@ cache_busted_github_raw_url() {
   esac
 }
 
+wget_is_gnu() {
+  wget --version 2>/dev/null | awk '/GNU Wget/ { found = 1 } END { exit !found }'
+}
+
+extract_first_github_sha() {
+  awk '
+    {
+      if (found) next
+      rest = $0
+      while (match(rest, /"sha"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"/)) {
+        token = substr(rest, RSTART, RLENGTH)
+        rest = substr(rest, RSTART + RLENGTH)
+        sub(/^"sha"[[:space:]]*:[[:space:]]*"/, "", token)
+        sub(/"$/, "", token)
+        if (length(token) == 40) {
+          print tolower(token)
+          found = 1
+          next
+        }
+      }
+    }
+  '
+}
+
 download_url_to_file() {
   local source_url="$1"
   local destination="$2"
 
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --proto '=https' --tlsv1.2 \
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
       --retry 3 --retry-delay 1 --connect-timeout 15 \
       -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' \
       "$source_url" -o "$destination"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$destination" \
-      --tries=3 --timeout=15 \
-      --header='Cache-Control: no-cache' --header='Pragma: no-cache' \
-      "$source_url"
+    [[ "$source_url" == https://* ]] || return 1
+    if wget_is_gnu; then
+      wget -qO "$destination" \
+        --https-only --tries=3 --timeout=15 \
+        --header='Cache-Control: no-cache' --header='Pragma: no-cache' \
+        "$source_url"
+    else
+      wget -q -O "$destination" -T 15 \
+        --header='Cache-Control: no-cache' --header='Pragma: no-cache' \
+        "$source_url"
+    fi
   else
     return 1
   fi
@@ -643,14 +690,20 @@ github_raw_immutable_url() {
   api_url="https://api.github.com/repos/${owner}/${repository}/commits/${revision}"
 
   if command -v curl >/dev/null 2>&1; then
-    commit="$(curl -fsSL --proto '=https' --tlsv1.2 \
+    commit="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
       --retry 2 --retry-delay 1 --connect-timeout 15 \
       -H 'Accept: application/vnd.github+json' "$api_url" \
-      | sed -n 's/^[[:space:]]*"sha":[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' | head -n 1)" || return 1
+      | extract_first_github_sha)" || return 1
   elif command -v wget >/dev/null 2>&1; then
-    commit="$(wget -qO- --tries=2 --timeout=15 \
-      --header='Accept: application/vnd.github+json' "$api_url" \
-      | sed -n 's/^[[:space:]]*"sha":[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' | head -n 1)" || return 1
+    if wget_is_gnu; then
+      commit="$(wget -qO- --https-only --tries=2 --timeout=15 \
+        --header='Accept: application/vnd.github+json' "$api_url" \
+        | extract_first_github_sha)" || return 1
+    else
+      commit="$(wget -q -O - -T 15 \
+        --header='Accept: application/vnd.github+json' "$api_url" \
+        | extract_first_github_sha)" || return 1
+    fi
   else
     return 1
   fi
@@ -767,7 +820,8 @@ prepare_caddy_permissions() {
 }
 
 validate_caddy_config() {
-  local runtime="${1:-$(caddy_runtime_binary)}" service_user service_group identity
+  local runtime="${1:-}" service_user service_group identity
+  [[ -n "$runtime" ]] || runtime="$(caddy_runtime_binary)"
   prepare_caddy_permissions || return 1
   identity="$(caddy_service_identity)" || return 1
   IFS=$'\t' read -r service_user service_group <<<"$identity"
@@ -859,7 +913,7 @@ write_caddy_l4_block() {
     !skip { print }
   ' "$CADDYFILE" >"$existing" || { rm -f -- "$existing"; return 1; }
 
-  if [[ "$(awk 'NF && $0 !~ /^[[:space:]]*#/ { print; exit }' "$existing")" == "{" ]]; then
+  if awk 'NF && $0 !~ /^[[:space:]]*#/ { found = ($0 ~ /^[[:space:]]*[{]([[:space:]]*(#.*)?)?$/); exit } END { exit !found }' "$existing"; then
     rm -f -- "$existing"
     error "现有 Caddyfile 已包含全局 options 块，无法自动插入 caddy-l4 配置；请先手工合并 layer4 配置。"
     return 1
@@ -986,6 +1040,7 @@ read_caddy_l4_panel() {
 
 apply_caddy_l4_state() {
   local panel_domain panel_host panel_port old_caddy old_site runtime old_state old_panel_domain old_panel_site_backup="" old_panel_site_path=""
+  local panel_site_state="" panel_rollback_file=""
   local -a panel=()
   local site_existed=false
   [[ -f "$CADDY_L4_STATE_FILE" ]] || { error "未找到 443 复用配置。"; return 1; }
@@ -1024,10 +1079,14 @@ apply_caddy_l4_state() {
     backup_file "$old_panel_site_path" "${old_panel_domain}.caddy-before-layer4-rename"
     rm -f -- "$old_panel_site_path"
   fi
-  if [[ -n "$panel_domain" ]] && ! write_caddy_l4_panel_site "$panel_domain" "$panel_host" "$panel_port" >/dev/null; then
-    [[ -z "$old_panel_site_backup" ]] || install -m 0644 "$old_panel_site_backup" "$old_panel_site_path"
-    rm -f "$old_caddy" "$old_state" "$old_site" "$old_panel_site_backup"
-    return 1
+  if [[ -n "$panel_domain" ]]; then
+    if ! panel_site_state="$(write_caddy_l4_panel_site "$panel_domain" "$panel_host" "$panel_port")"; then
+      [[ -z "$old_panel_site_backup" ]] || install -m 0644 "$old_panel_site_backup" "$old_panel_site_path"
+      rm -f -- "$old_caddy" "$old_state" "$old_site" "$old_panel_site_backup"
+      return 1
+    fi
+    IFS=$'\t' read -r _ panel_rollback_file <<< "$panel_site_state"
+    [[ -z "$panel_rollback_file" ]] || rm -f -- "$panel_rollback_file"
   fi
   write_caddy_l4_block "$panel_domain" "$( [[ -n "$panel_domain" ]] && printf '%s:%s' "$(format_upstream_host "$panel_host")" "$panel_port" )" || {
     cp -a "$old_caddy" "$CADDYFILE"
@@ -1148,7 +1207,7 @@ manage_caddy_l4_reality() {
 }
 
 edit_caddy_l4_reality() {
-  local action="$1" sni host port tmp existing_type existing_sni existing_host existing_port existing_proxy choice index=0 state_backup
+  local action="$1" sni host port tmp existing_type existing_sni existing_host existing_port choice index=0 state_backup
   local -a rows=()
   [[ -f "$CADDY_L4_STATE_FILE" ]] || { error "请先初始化 443 端口复用。"; return 1; }
   printf '\n'
@@ -1175,7 +1234,7 @@ edit_caddy_l4_reality() {
       ;;
     2|3)
       [[ "$action" == 2 ]] && printf '选择要修改的映射：\n' || printf '选择要删除的映射：\n'
-      while IFS=$'\t' read -r existing_type existing_sni existing_host existing_port existing_proxy; do
+      while IFS=$'\t' read -r existing_type existing_sni existing_host existing_port _; do
         [[ "$existing_type" == R ]] || continue
         ((index+=1)); rows+=("$existing_sni|$existing_host|$existing_port")
         printf '  [%d] %s -> %s:%s\n' "$index" "$existing_sni" "$(format_upstream_host "$existing_host")" "$existing_port"
@@ -1203,7 +1262,7 @@ edit_caddy_l4_reality() {
       fi
       state_backup="$(mktemp)" || return 1
       cp -a "$CADDY_L4_STATE_FILE" "$state_backup" || { rm -f "$state_backup"; return 1; }
-      tmp="$(mktemp)" || return 1
+      tmp="$(mktemp)" || { rm -f "$state_backup"; return 1; }
       if [[ "$action" == 2 ]]; then
         awk -F '\t' -v old="$old_sni" -v s="$sni" -v h="$host" -v p="$port" 'BEGIN{OFS="\t"} $1=="R" && $2==old {$2=s;$3=h;$4=p} {print}' "$CADDY_L4_STATE_FILE" >"$tmp"
       else
@@ -1257,7 +1316,7 @@ edit_caddy_l4_panel() {
   fi
   state_backup="$(mktemp)" || return 1
   cp -a "$CADDY_L4_STATE_FILE" "$state_backup" || { rm -f "$state_backup"; return 1; }
-  tmp="$(mktemp)" || return 1
+  tmp="$(mktemp)" || { rm -f "$state_backup"; return 1; }
   awk -F '\t' -v d="$domain" -v h="$host" -v p="$port" 'BEGIN{OFS="\t"} $1=="P"{$2=d;$3=h;$4=p} {print}' "$CADDY_L4_STATE_FILE" >"$tmp"
   cat "$tmp" >"$CADDY_L4_STATE_FILE"; rm -f "$tmp"
   if ! apply_caddy_l4_state "$old_domain"; then cp -a "$state_backup" "$CADDY_L4_STATE_FILE"; rm -f "$state_backup"; return 1; fi
@@ -1307,6 +1366,7 @@ enable_saved_caddy_l4() {
     if [[ "$site_existed" == true ]]; then cp -a "${snapshot_dir}/panel.caddy" "$target"; elif [[ -n "$target" ]]; then rm -f -- "$target"; fi
     if [[ "$dropin_existed" == true ]]; then install -d -m 0755 "$(dirname "$CADDY_L4_SERVICE_DROPIN")"; cp -a "${snapshot_dir}/caddyctl-l4.conf" "$CADDY_L4_SERVICE_DROPIN"; fi
     refresh_caddy_service_definition >/dev/null 2>&1 || true
+    [[ -z "$site_rollback" ]] || rm -f -- "$site_rollback"
     rm -rf -- "$snapshot_dir"; return 1
   fi
   runtime="$(caddy_runtime_binary)"
@@ -1319,6 +1379,7 @@ enable_saved_caddy_l4() {
     if [[ "$dropin_existed" == true ]]; then install -d -m 0755 "$(dirname "$CADDY_L4_SERVICE_DROPIN")"; cp -a "${snapshot_dir}/caddyctl-l4.conf" "$CADDY_L4_SERVICE_DROPIN"; fi
     refresh_caddy_service_definition >/dev/null 2>&1 || true
     caddy_service restart >/dev/null 2>&1 || true
+    [[ -z "$site_rollback" ]] || rm -f -- "$site_rollback"
     rm -rf -- "$snapshot_dir"; return 1
   fi
   [[ -z "$site_rollback" ]] || rm -f -- "$site_rollback"
@@ -1351,7 +1412,7 @@ caddy_l4_go_arch() {
 }
 
 prepare_caddy_l4_go() {
-  local build_dir="$1" go_arch archive go_root go_bin download_url
+  local build_dir="$1" go_arch tarball archive sha256_file expected_sha actual_sha go_root go_bin download_url sha256_url
   if caddy_l4_go_supported; then
     command -v go
     return 0
@@ -1363,14 +1424,38 @@ prepare_caddy_l4_go() {
   fi
   go_arch="$(caddy_l4_go_arch)" || { error "当前 CPU 架构没有匹配的 Go 工具链。"; return 1; }
   command -v tar >/dev/null 2>&1 || { error "未找到 tar，无法解压临时 Go 工具链。"; return 1; }
-  archive="${build_dir}/go${CADDY_L4_GO_VERSION}.linux-${go_arch}.tar.gz"
+  tarball="go${CADDY_L4_GO_VERSION}.linux-${go_arch}.tar.gz"
+  archive="${build_dir}/${tarball}"
+  sha256_file="${archive}.sha256"
   go_root="${build_dir}/go"
-  download_url="https://go.dev/dl/go${CADDY_L4_GO_VERSION}.linux-${go_arch}.tar.gz"
+  download_url="https://go.dev/dl/${tarball}"
+  sha256_url="${download_url}.sha256"
   info "正在下载临时 Go ${CADDY_L4_GO_VERSION}（不会替换系统 Go）..." >&2
   download_url_to_file "$download_url" "$archive" || {
     error "临时 Go 工具链下载失败，请检查网络或设置 CADDYCTL_GO_VERSION。"
     return 1
   }
+  download_url_to_file "$sha256_url" "$sha256_file" || {
+    error "临时 Go 工具链 SHA-256 校验文件下载失败，已中止构建。"
+    return 1
+  }
+  expected_sha="$(awk 'NF { print tolower($1); exit }' "$sha256_file")"
+  if [[ ! "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+    error "临时 Go 工具链 SHA-256 校验文件格式异常，已中止构建。"
+    return 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual_sha="$(sha256sum "$archive" | awk '{print tolower($1)}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual_sha="$(shasum -a 256 "$archive" | awk '{print tolower($1)}')"
+  else
+    error "未找到 sha256sum 或 shasum，无法校验临时 Go 工具链哈希。"
+    return 1
+  fi
+  if [[ "$actual_sha" != "$expected_sha" ]]; then
+    error "临时 Go 工具链 SHA-256 校验失败，已丢弃文件。"
+    return 1
+  fi
   tar -xzf "$archive" -C "$build_dir" || {
     error "临时 Go 工具链解压失败。"
     return 1
@@ -1439,8 +1524,15 @@ install_caddy_l4_binary() {
   mkdir -p "$build_dir/tmp" "$build_dir/gotmp" || {
     rm -rf -- "$build_dir"; trap - INT TERM; error "无法创建 Go 临时目录。"; return 1
   }
+  local -a xcaddy_args=(build --output "$temp_binary")
+  if [[ -n "$CADDY_L4_PLUGIN_VERSION" ]]; then
+    xcaddy_args+=(--with "github.com/mholt/caddy-l4@${CADDY_L4_PLUGIN_VERSION}")
+  else
+    xcaddy_args+=(--with "github.com/mholt/caddy-l4")
+  fi
+  xcaddy_args+=(--with "github.com/caddy-dns/cloudflare")
   if ! env PATH="${go_bin_dir}:$PATH" GOTOOLCHAIN=local TMPDIR="$build_dir/tmp" GOTMPDIR="$build_dir/gotmp" GOPATH="${build_dir}/gopath" GOMODCACHE="${build_dir}/modcache" GOCACHE="${build_dir}/gocache" \
-      "$xcaddy_path" build --output "$temp_binary" --with github.com/mholt/caddy-l4; then
+      "$xcaddy_path" "${xcaddy_args[@]}"; then
     rm -rf -- "$build_dir"; trap - INT TERM; error "caddy-l4 构建失败。"; return 1
   fi
   if ! caddy_l4_binary_has_listener_module "$temp_binary"; then
@@ -1496,8 +1588,8 @@ disable_caddy_l4_service() {
 }
 
 configure_caddy_l4() {
-  local mode panel_domain="" panel_host="" panel_port="" reality_sni="" reality_host="" reality_port="" reality_backend=""
-  local site_state had_existing rollback_file snapshot_dir caddyfile_existed=false state_existed=false dropin_existed=false
+  local mode panel_domain="" panel_host="" panel_port="" reality_sni="" reality_host="" reality_port=""
+  local site_state had_existing rollback_file="" snapshot_dir caddyfile_existed=false state_existed=false dropin_existed=false
   local runtime
 
   if [[ ! -x "$REAL_CADDY" ]]; then
@@ -1533,7 +1625,6 @@ configure_caddy_l4() {
     read -r -p "Xray/Realm Reality 后端端口：" reality_port
     is_valid_port "$reality_port" || { error "Reality 端口必须是 1-65535 之间的整数。"; return 1; }
     [[ "$reality_port" != 443 ]] || { error "Reality 后端端口不能使用 443，否则会与 Caddy 冲突。"; return 1; }
-    reality_backend="$(format_upstream_host "$reality_host"):${reality_port}"
   fi
   if ! confirm_action "确认启用 443 SNI 分流（面板：${panel_domain:-未配置}；Reality：${reality_sni:-未配置}）？"; then
     info "已取消。"
@@ -1587,6 +1678,7 @@ configure_caddy_l4() {
     caddy_service restart >/dev/null 2>&1 || true
     rm -rf -- "$snapshot_dir"; return 1
   fi
+  [[ -z "$rollback_file" ]] || rm -f -- "$rollback_file"
   rm -rf -- "$snapshot_dir"
   success "443 SNI 分流已启用。"
   [[ -z "$panel_domain" ]] || info "面板：https://${panel_domain}:443 -> caddy-l4 TLS 终止 -> HTTP ${panel_host}:${panel_port}"
@@ -1660,7 +1752,7 @@ delete_caddy_l4_config() {
   if caddy_l4_config_present; then
     info "当前存在 443 复用配置，删除前需要先关闭复用。"
     disable_caddy_l4 || return 1
-    if caddy_l4_enabled; then
+    if caddy_l4_config_present; then
       info "已取消关闭操作，未删除任何配置。"
       return 0
     fi
@@ -1805,10 +1897,10 @@ install_caddy_apt() {
   if [[ $apt_ready -eq 1 ]] && command -v curl >/dev/null 2>&1 \
       && command -v gpg >/dev/null 2>&1; then
     install -d -m 0755 /usr/share/keyrings
-    if curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
+    if curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
         | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg; then
       chmod o+r /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-      if curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
+      if curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
           -o /etc/apt/sources.list.d/caddy-stable.list; then
         chmod o+r /etc/apt/sources.list.d/caddy-stable.list
         if apt-get update \
@@ -1872,7 +1964,15 @@ install_caddy_github_deb() {
   }
 
   version="$(download_url_to_file "$CADDY_GITHUB_API" - 2>/dev/null \
-    | sed -n 's/.*"tag_name":[[:space:]]*"v\([^"]*\)".*/\1/p' | head -n 1)"
+    | awk '
+      !found && match($0, /"tag_name"[[:space:]]*:[[:space:]]*"v[^"]+"/) {
+        token = substr($0, RSTART, RLENGTH)
+        sub(/^"tag_name"[[:space:]]*:[[:space:]]*"v/, "", token)
+        sub(/"$/, "", token)
+        print token
+        found = 1
+      }
+    ')"
   if [[ -z "$version" ]]; then
     rm -rf -- "$temp_dir"
     error "无法从 GitHub 获取 Caddy 最新稳定版本。"
@@ -1947,8 +2047,12 @@ install_caddy() {
   require_caddy_service_manager || return 1
 
   if [[ -x "$REAL_CADDY" ]] && ! uses_openrc; then
-    warn "Caddy 已安装：$($REAL_CADDY version 2>/dev/null || printf '版本未知')"
+    warn "Caddy 已安装：$("$REAL_CADDY" version 2>/dev/null || printf '版本未知')"
   else
+    if ! uses_openrc && [[ -f "$CADDYFILE" ]] && grep -Fq "$CADDY_L4_MARKER_BEGIN" "$CADDYFILE" 2>/dev/null; then
+      info "检测到保留的 443 复用配置，先准备 caddy-l4 以保证软件包安装校验通过..."
+      install_caddy_l4_binary && enable_caddy_l4_service || return 1
+    fi
     package_manager="$(detect_package_manager)"
     info "正在使用 ${package_manager} 安装 Caddy 软件包..."
 
@@ -1970,9 +2074,9 @@ install_caddy() {
 
   if uses_openrc; then
     prepare_openrc_caddy_logs || return 1
-    if caddy_l4_config_present; then
-      install_caddy_l4_binary && enable_caddy_l4_service || return 1
-    fi
+  fi
+  if caddy_l4_config_present || { [[ -f "$CADDYFILE" ]] && grep -Fq "$CADDY_L4_MARKER_BEGIN" "$CADDYFILE" 2>/dev/null; }; then
+    install_caddy_l4_binary && enable_caddy_l4_service || return 1
   fi
   initialize_caddyfile || return 1
   install_manager_command || return 1
@@ -2003,7 +2107,7 @@ update_caddy() {
 
   backup_file "$CADDYFILE" "Caddyfile-before-update"
   package_manager="$(detect_package_manager)"
-  info "更新前版本：$($REAL_CADDY version 2>/dev/null || printf '未知')"
+  info "更新前版本：$("$REAL_CADDY" version 2>/dev/null || printf '未知')"
 
   case "$package_manager" in
     apt)
@@ -2052,7 +2156,9 @@ update_caddy() {
     error "更新完成，但服务重启失败。请查看日志。"
     return 1
   }
-  success "当前版本：$($REAL_CADDY version 2>/dev/null || printf '未知')"
+  local runtime_bin
+  runtime_bin="$(caddy_runtime_binary)"
+  success "当前版本：$("$runtime_bin" version 2>/dev/null || "$REAL_CADDY" version 2>/dev/null || printf '未知')"
 }
 
 install_or_update_caddy() {
@@ -2093,23 +2199,44 @@ remove_caddy_package() {
     return $?
   fi
 
-  if caddy_l4_enabled; then
-    disable_caddy_l4_service
-  fi
-  rm -f -- "$CADDY_L4_BINARY"
   systemctl disable --now caddy >/dev/null 2>&1 || true
   package_manager="$(detect_package_manager)"
 
   case "$package_manager" in
-    apt) DEBIAN_FRONTEND=noninteractive apt-get remove -y caddy ;;
-    dnf) dnf remove -y caddy ;;
-    *) error "无法识别包管理器，未卸载软件包。"; return 1 ;;
+    apt)
+      if ! DEBIAN_FRONTEND=noninteractive apt-get remove -y caddy; then
+        error "软件包卸载失败。"
+        return 1
+      fi
+      ;;
+    dnf)
+      if ! dnf remove -y caddy; then
+        error "软件包卸载失败。"
+        return 1
+      fi
+      ;;
+    *)
+      error "无法识别包管理器，未卸载软件包。"
+      return 1
+      ;;
   esac
 
-  if [[ $? -ne 0 ]]; then
-    error "软件包卸载失败。"
-    return 1
+  if caddy_l4_config_present || [[ -f "$CADDY_L4_SERVICE_DROPIN" ]] \
+      || { [[ -f "$CADDYFILE" ]] && grep -Fq "$CADDY_L4_MARKER_BEGIN" "$CADDYFILE" 2>/dev/null; }; then
+    if [[ -f "$CADDYFILE" ]] && grep -Fq "$CADDY_L4_MARKER_BEGIN" "$CADDYFILE" 2>/dev/null; then
+      local panel_site
+      for panel_site in "$SITES_DIR"/*.caddy; do
+        [[ -f "$panel_site" ]] || continue
+        if grep -Fq '# 由 CaddyCtl 管理：443 SNI 分流后的 3x-ui 面板入口。' "$panel_site"; then
+          backup_file "$panel_site" "$(basename "$panel_site").before-uninstall"
+          mv -f -- "$panel_site" "${panel_site}${CADDY_L4_DISABLED_SITE_SUFFIX}"
+        fi
+      done
+      remove_caddy_l4_block || warn "未能从 Caddyfile 移除 443 复用区块，请重装后检查。"
+    fi
+    disable_caddy_l4_service || true
   fi
+  rm -f -- "$CADDY_L4_BINARY"
 
   return 0
 }
@@ -2125,6 +2252,9 @@ uninstall_caddy() {
 
   remove_caddy_package || return 1
   success "Caddy 已卸载，配置、证书数据和管理菜单均已保留。"
+  if [[ -f "$CADDY_L4_STATE_FILE" ]] && ! uses_openrc; then
+    info "443 端口复用配置已保留在 ${CADDY_L4_STATE_FILE}，重装 Caddy 后可在主菜单第 15 项一键重新启用。"
+  fi
   info "需要重新安装时，输入 caddyctl 并选择“安装或更新 Caddy”。"
 }
 
@@ -2150,15 +2280,24 @@ uninstall_manager() {
 }
 
 uninstall_everything() {
+  local cache_dir dropin_dir
+  cache_dir="$(dirname "$CADDY_L4_CACHE_BINARY")"
+  dropin_dir="$(dirname "$CADDY_L4_SERVICE_DROPIN")"
   warn "这将卸载 Caddy 和 CaddyCtl 管理菜单，停止反向代理服务。"
-  warn "这还将永久删除 Caddy 配置、站点配置、证书数据和 CaddyCtl 备份。"
-  warn "将删除：${CADDY_CONFIG_DIR}、${CADDY_DATA_DIR}、${BACKUP_DIR}。"
+  warn "这还将永久删除 Caddy 配置、站点配置、证书数据、缓存和 CaddyCtl 备份。"
+  warn "将删除：${CADDY_CONFIG_DIR}、${CADDY_DATA_DIR}、${BACKUP_DIR}、${cache_dir}。"
   confirm_action "确认完全卸载 Caddy 和 CaddyCtl？" || { info "已取消。"; return 0; }
 
   remove_caddy_package || return 1
   remove_manager_files
-  rm -rf -- "$CADDY_CONFIG_DIR" "$CADDY_DATA_DIR" "$BACKUP_DIR"
-  success "Caddy、CaddyCtl、配置、证书数据和备份均已完全卸载。"
+  rm -rf -- "$CADDY_CONFIG_DIR" "$CADDY_DATA_DIR" "$BACKUP_DIR" "$cache_dir"
+  rm -f -- /etc/apt/sources.list.d/caddy-stable.list.disabled
+  if ! uses_openrc; then
+    rm -f -- "$CADDY_L4_SERVICE_DROPIN"
+    rmdir -- "$dropin_dir" 2>/dev/null || true
+    refresh_caddy_service_definition >/dev/null 2>&1 || true
+  fi
+  success "Caddy、CaddyCtl、配置、证书数据、缓存和备份均已完全卸载。"
 }
 
 uninstall_menu() {
@@ -2169,7 +2308,7 @@ uninstall_menu() {
   printf '  2. 卸载 CaddyCtl 管理菜单（保留 Caddy、配置和证书）\n'
   printf '  3. 完全卸载 Caddy 和 CaddyCtl（删除配置、证书和备份）\n'
   printf '  0. 返回\n'
-  read -r -p "请选择 [0-3]：" choice
+  read -r -p "请选择 [0-3]：" choice || return 0
 
   case "$choice" in
     1) uninstall_caddy ;;
@@ -2183,7 +2322,7 @@ uninstall_menu() {
 is_valid_domain() {
   local domain="$1"
   [[ ${#domain} -le 253 ]] || return 1
-  [[ "$domain" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]]
+  [[ "$domain" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+([A-Za-z]{2,63}|[Xx][Nn]--[A-Za-z0-9]([A-Za-z0-9-]{0,57}[A-Za-z0-9])?)$ ]]
 }
 
 is_valid_upstream_host() {
@@ -2282,7 +2421,8 @@ save_proxy_config() {
     error "后端服务协议只能是 http 或 https。"
     return 1
   fi
-  if caddy_l4_enabled && [[ -f "$CADDY_L4_STATE_FILE" ]]       && awk -F '\t' -v d="$domain" '$1 == "P" && $2 == d {found=1} $1 == "R" && $2 == d {found=1} END {exit !found}' "$CADDY_L4_STATE_FILE"; then
+  if caddy_l4_config_present && [[ -f "$CADDY_L4_STATE_FILE" ]] \
+      && awk -F '\t' -v d="${domain,,}" '$1 == "P" && tolower($2) == d {found=1} $1 == "R" && tolower($2) == d {found=1} END {exit !found}' "$CADDY_L4_STATE_FILE"; then
     error "域名 ${domain} 已被 443 复用的面板或 Reality SNI 占用，请使用其他域名。"
     return 1
   fi
@@ -2505,7 +2645,7 @@ configure_proxy() {
   printf '  1. 手动填写服务地址和端口\n'
   printf '  2. Docker 容器连接向导（仅适用于 Docker 容器）\n'
   printf '  0. 返回\n'
-  read -r -p "请选择 [0-2]：" mode
+  read -r -p "请选择 [0-2]：" mode || return 0
 
   case "$mode" in
     1) configure_manual_proxy ;;
@@ -2679,12 +2819,12 @@ show_config() {
     warn "暂未配置反向代理站点。"
   fi
 
-  read -r -p "是否查看原始 Caddy 配置？[y/N，回车默认 N]：" answer
+  read -r -p "是否查看原始 Caddy 配置？[y/N，回车默认 N]：" answer || return 0
   [[ "$answer" =~ ^[Yy]$ ]] && show_raw_config
 }
 
 is_local_upstream_host() {
-  local host="$1"
+  local host="$1" network_id
 
   case "$host" in
     localhost|127.0.0.1|::1) return 0 ;;
@@ -2788,7 +2928,7 @@ diagnose_upstream() {
   printf '  1. 自动检测全部已配置的反向代理\n'
   printf '  2. 手动检测未配置的服务地址\n'
   printf '  0. 返回\n'
-  read -r -p "请选择 [0-2]：" mode
+  read -r -p "请选择 [0-2]：" mode || return 0
 
   case "$mode" in
     1)
@@ -3052,11 +3192,39 @@ show_all_local_listeners() {
 }
 
 listener_pid_from_details() {
-  sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' | head -n 1
+  awk '
+    !found && match($0, /pid=[0-9]+/) {
+      print substr($0, RSTART + 4, RLENGTH - 4)
+      found = 1
+      next
+    }
+    !found && NF >= 7 && $7 ~ /^[0-9]+\// {
+      token = $7
+      sub(/\/.*$/, "", token)
+      print token
+      found = 1
+    }
+  '
 }
 
 listener_process_from_details() {
-  sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | head -n 1
+  awk '
+    !found && match($0, /users:\(\("[^"]+"/) {
+      token = substr($0, RSTART, RLENGTH)
+      sub(/^users:\(\("/, "", token)
+      sub(/"$/, "", token)
+      print token
+      found = 1
+      next
+    }
+    !found && NF >= 7 && $7 ~ /^[0-9]+\/[^[:space:]]+/ {
+      token = $7
+      sub(/^[0-9]+\//, "", token)
+      sub(/:$/, "", token)
+      print token
+      found = 1
+    }
+  '
 }
 
 is_valid_ipv4() {
@@ -3223,21 +3391,21 @@ find_npm_gateway_targets() {
 }
 
 preferred_npm_gateway_target() {
-  local target container_id container_name network gateway
+  local target network
   local -a targets=("$@")
 
   (( ${#targets[@]} > 0 )) || return 1
   # NPMCtl creates npmctl_default. Prefer it when NPM is attached to several
   # bridge networks, then fall back to Docker's default bridge.
   for target in "${targets[@]}"; do
-    IFS=$'\t' read -r container_id container_name network gateway <<< "$target"
+    IFS=$'\t' read -r _ _ network _ <<< "$target"
     if [[ "$network" == npmctl_default ]]; then
       printf '%s\n' "$target"
       return 0
     fi
   done
   for target in "${targets[@]}"; do
-    IFS=$'\t' read -r container_id container_name network gateway <<< "$target"
+    IFS=$'\t' read -r _ _ network _ <<< "$target"
     if [[ "$network" == bridge ]]; then
       printf '%s\n' "$target"
       return 0
@@ -3303,7 +3471,8 @@ kopia_environment_exports() {
   local has_config_path="false"
 
   [[ -r "/proc/$pid/environ" ]] || return 0
-  run_user="$(ps -o user= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+  run_user="$(stat -c '%U' "/proc/$pid" 2>/dev/null || ps -o user= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+  [[ "$run_user" != "UNKNOWN" ]] || run_user=""
   while IFS= read -r -d '' environment_item; do
     name="${environment_item%%=*}"
     value="${environment_item#*=}"
@@ -3328,6 +3497,7 @@ apply_kopia_listener_address() {
   local port="$2"
   local bind_host="$3"
   local unit wrapper_dir wrapper_path override_dir override_path
+  local run_user run_group
   local previous_wrapper="" previous_override="" had_wrapper="false" had_override="false"
   local temp_wrapper temp_override arg attempt listener_ready="false"
   local -a command filtered
@@ -3345,6 +3515,16 @@ apply_kopia_listener_address() {
       return 1
       ;;
   esac
+  run_user="$(systemctl show "$unit" --property=User --value 2>/dev/null || true)"
+  run_user="${run_user:-root}"
+  if ! id "$run_user" >/dev/null 2>&1; then
+    error "无法识别服务 ${unit} 的运行用户（${run_user}），无法安全自动修改。"
+    return 1
+  fi
+  run_group="$(systemctl show "$unit" --property=Group --value 2>/dev/null || true)"
+  if [[ -z "$run_group" ]]; then
+    run_group="$(id -gn "$run_user" 2>/dev/null || printf 'root\n')"
+  fi
   if ! mapfile -d '' -t command < "/proc/$pid/cmdline" || [[ ${#command[@]} -eq 0 ]]; then
     error "无法读取当前 Kopia 启动命令。"
     return 1
@@ -3403,9 +3583,10 @@ apply_kopia_listener_address() {
     backup_file "$override_path" "${unit}-listener-override"
   fi
 
-  install -d -m 0700 "$wrapper_dir" "$override_dir"
-  install -m 0700 "$temp_wrapper" "$wrapper_path"
-  install -m 0600 "$temp_override" "$override_path"
+  install -d -m 0755 "$MANAGER_DIR" "$override_dir"
+  install -d -m 0711 "$wrapper_dir"
+  install -o "$run_user" -g "$run_group" -m 0700 "$temp_wrapper" "$wrapper_path"
+  install -m 0644 "$temp_override" "$override_path"
   rm -f -- "$temp_wrapper" "$temp_override"
   systemctl daemon-reload
   if systemctl restart "$unit" && systemctl is-active --quiet "$unit"; then
@@ -3421,7 +3602,7 @@ apply_kopia_listener_address() {
     rm -f -- "$previous_wrapper" "$previous_override"
     success "Kopia 监听地址已更新为 ${bind_host}:${port}。"
     if [[ "$bind_host" == "127.0.0.1" ]]; then
-      info "请使用第 6 项检查对应站点，将后端服务地址同步改为 127.0.0.1。"
+      info "请使用第 7 项检查对应站点，将后端服务地址同步改为 127.0.0.1。"
     fi
     show_local_listener "$port"
     return 0
@@ -3429,12 +3610,12 @@ apply_kopia_listener_address() {
 
   error "Kopia 重启或监听验证失败，正在恢复原有启动配置。"
   if [[ "$had_wrapper" == "true" ]]; then
-    install -m 0700 "$previous_wrapper" "$wrapper_path"
+    install -o "$run_user" -g "$run_group" -m 0700 "$previous_wrapper" "$wrapper_path"
   else
     rm -f -- "$wrapper_path"
   fi
   if [[ "$had_override" == "true" ]]; then
-    install -m 0600 "$previous_override" "$override_path"
+    install -m 0644 "$previous_override" "$override_path"
   else
     rm -f -- "$override_path"
   fi
@@ -3451,7 +3632,7 @@ adopt_manual_kopia_service() {
   local unit_path="/etc/systemd/system/${unit}"
   local wrapper_dir="${MANAGER_DIR}/service-wrappers"
   local wrapper_path="${wrapper_dir}/${unit}.sh"
-  local run_user parent_pid
+  local run_user run_group parent_pid wrapper_fd=""
   local temp_wrapper temp_unit argument
   local -a command
   local i has_server="false" has_start="false"
@@ -3476,10 +3657,14 @@ adopt_manual_kopia_service() {
     error "当前 Kopia 命令不是 server start 模式，无法安全接管。"
     return 1
   fi
-  run_user="$(ps -o user= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
-  if [[ -z "$run_user" ]] || ! id "$run_user" >/dev/null 2>&1; then
+  run_user="$(stat -c '%U' "/proc/$pid" 2>/dev/null || ps -o user= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+  if [[ -z "$run_user" || "$run_user" == "UNKNOWN" ]] || ! id "$run_user" >/dev/null 2>&1; then
     error "无法识别 Kopia 进程的运行用户，无法安全接管。"
     return 1
+  fi
+  run_group="$(stat -c '%G' "/proc/$pid" 2>/dev/null || id -gn "$run_user" 2>/dev/null || true)"
+  if [[ -z "$run_group" || "$run_group" == "UNKNOWN" ]]; then
+    run_group="$(id -gn "$run_user" 2>/dev/null || printf 'root\n')"
   fi
   parent_pid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
   if [[ "$parent_pid" != "1" ]]; then
@@ -3501,7 +3686,9 @@ adopt_manual_kopia_service() {
     printf '[Unit]\nDescription=CaddyCtl managed Kopia server on TCP %s\n' "$port"
     printf 'Wants=network-online.target\nAfter=network-online.target\n\n'
     printf '[Service]\nType=simple\n'
-    [[ "$run_user" != "root" ]] && printf 'User=%s\n' "$run_user"
+    if [[ "$run_user" != "root" ]]; then
+      printf 'User=%s\nGroup=%s\n' "$run_user" "$run_group"
+    fi
     printf 'ExecStart=%s\nRestart=on-failure\nRestartSec=5\n\n' "$wrapper_path"
     printf '[Install]\nWantedBy=multi-user.target\n'
   } >"$temp_unit"
@@ -3514,8 +3701,9 @@ adopt_manual_kopia_service() {
     return 0
   }
 
-  install -d -m 0700 "$wrapper_dir"
-  install -m 0700 "$temp_wrapper" "$wrapper_path"
+  install -d -m 0755 "$MANAGER_DIR"
+  install -d -m 0711 "$wrapper_dir"
+  install -o "$run_user" -g "$run_group" -m 0700 "$temp_wrapper" "$wrapper_path"
   install -m 0644 "$temp_unit" "$unit_path"
   rm -f -- "$temp_wrapper" "$temp_unit"
   systemctl daemon-reload
@@ -3543,8 +3731,27 @@ adopt_manual_kopia_service() {
 
   error "systemd 服务启动失败，正在尝试恢复原手工启动方式。"
   systemctl stop "$unit" >/dev/null 2>&1 || true
-  "$wrapper_path" >/dev/null 2>&1 &
-  rm -f -- "$wrapper_path" "$unit_path"
+  if [[ -r "$wrapper_path" ]] && exec {wrapper_fd}<"$wrapper_path"; then
+    rm -f -- "$wrapper_path" "$unit_path"
+    if [[ "$run_user" == "root" ]]; then
+      if command -v setsid >/dev/null 2>&1; then
+        setsid bash -s <&"$wrapper_fd" >/dev/null 2>&1 &
+      else
+        nohup bash -s <&"$wrapper_fd" >/dev/null 2>&1 &
+      fi
+    elif command -v runuser >/dev/null 2>&1; then
+      if command -v setsid >/dev/null 2>&1; then
+        setsid runuser -u "$run_user" -g "$run_group" -- bash -s <&"$wrapper_fd" >/dev/null 2>&1 &
+      else
+        nohup runuser -u "$run_user" -g "$run_group" -- bash -s <&"$wrapper_fd" >/dev/null 2>&1 &
+      fi
+    else
+      warn "未找到 runuser，无法以原用户 ${run_user} 恢复 Kopia，请手动启动。"
+    fi
+    exec {wrapper_fd}<&-
+  else
+    rm -f -- "$wrapper_path" "$unit_path"
+  fi
   systemctl daemon-reload
   warn "已尝试按原命令恢复 Kopia。请使用 ss 或 caddyctl 菜单确认端口监听状态。"
   return 1
@@ -3576,7 +3783,7 @@ manage_kopia_listener() {
     warn "Kopia 当前是已脱离终端的手工命令（由 PID 1 收养），不是 systemd 服务。"
     printf '  1. 接管为 CaddyCtl 管理的 systemd 服务（保留当前启动参数）\n'
     printf '  0. 返回\n'
-    read -r -p "请选择 [0-1]：" mode
+    read -r -p "请选择 [0-1]：" mode || return 0
     case "$mode" in
       1)
         if adopt_manual_kopia_service "$pid" "$port"; then
@@ -3597,7 +3804,7 @@ manage_kopia_listener() {
   printf '  2. Docker NPM 访问宿主机服务（网关模式，自动识别并验证）\n'
   printf '  3. 允许服务器公网 IP 访问：0.0.0.0:%s（需配合防火墙）\n' "$port"
   printf '  0. 返回\n'
-  read -r -p "请选择 [0-3]：" mode
+  read -r -p "请选择 [0-3]：" mode || return 0
 
   case "$mode" in
     1) bind_host="127.0.0.1" ;;
@@ -3712,7 +3919,7 @@ prompt_generic_systemd_bind_host() {
   printf '  3. [指定网卡] 仅指定服务器 IPv4 地址可访问（适用于内网或特定公网 IP）\n'
   printf '  4. [公网] 所有 IPv4 可访问：0.0.0.0:%s（需配置防火墙）\n' "$port"
   printf '  0. 返回\n'
-  read -r -p "请选择 [0-4]：" mode
+  read -r -p "请选择 [0-4]：" mode || return 1
 
   case "$mode" in
     1) GENERIC_BIND_HOST="127.0.0.1" ;;
@@ -3721,7 +3928,7 @@ prompt_generic_systemd_bind_host() {
       if (( ${#npm_targets[@]} == 0 )); then
         warn "未自动识别到带 IPv4 Docker 网络网关的 Nginx Proxy Manager 容器。"
         show_running_docker_containers
-        read -r -p "输入 NPM 容器名称或 ID（直接回车返回）:" manual_container
+        read -r -p "输入 NPM 容器名称或 ID（直接回车返回）:" manual_container || return 1
         [[ -n "$manual_container" ]] || return 1
         mapfile -t npm_targets < <(docker_gateway_targets_for_container "$manual_container")
         if (( ${#npm_targets[@]} == 0 )); then
@@ -3742,7 +3949,7 @@ prompt_generic_systemd_bind_host() {
           IFS=$'\t' read -r npm_container_id npm_container_name npm_network npm_gateway <<< "${npm_targets[$i]}"
           printf '  %d. 容器 %s，网络 %s，网关 %s\n' "$((i + 1))" "$npm_container_name" "$npm_network" "$npm_gateway"
         done
-        read -r -p "请选择 [1-${#npm_targets[@]}]：" selection
+        read -r -p "请选择 [1-${#npm_targets[@]}]：" selection || return 1
         if [[ ! "$selection" =~ ^[0-9]+$ ]] || (( selection < 1 || selection > ${#npm_targets[@]} )); then
           error "无效选项：$selection"
           return 1
@@ -3762,7 +3969,7 @@ prompt_generic_systemd_bind_host() {
       info "将请求应用监听 ${npm_gateway}:${port}；这不是将 systemd 服务挂载到 NPM 容器。"
       ;;
     3)
-      read -r -p "服务器本机 IPv4 地址：" manual_host
+      read -r -p "服务器本机 IPv4 地址：" manual_host || return 1
       if ! is_valid_ipv4 "$manual_host" || ! is_local_upstream_host "$manual_host"; then
         error "该地址不是服务器当前网卡上的 IPv4 地址。"
         return 1
@@ -3883,14 +4090,26 @@ apply_generic_systemd_listener_address() {
   cp -a -- "$config_path" "$rollback_backup"
   chown --reference="$config_path" "$temp_file"
   chmod --reference="$config_path" "$temp_file"
-  awk -v old="$old_address" -v new="$new_address" '
-    {
-      while ((position = index($0, old)) > 0) {
-        $0 = substr($0, 1, position - 1) new substr($0, position + length(old))
-      }
-      print
+  if ! OLD_ADDRESS="$old_address" NEW_ADDRESS="$new_address" awk '
+    BEGIN {
+      old = ENVIRON["OLD_ADDRESS"]
+      new = ENVIRON["NEW_ADDRESS"]
+      old_len = length(old)
     }
-  ' "$config_path" >"$temp_file"
+    {
+      rest = $0
+      out = ""
+      while (old_len > 0 && (pos = index(rest, old)) > 0) {
+        out = out substr(rest, 1, pos - 1) new
+        rest = substr(rest, pos + old_len)
+      }
+      print out rest
+    }
+  ' "$config_path" >"$temp_file"; then
+    rm -f -- "$temp_file" "$previous_file" "$rollback_backup"
+    error "写入新监听配置失败，已取消。"
+    return 1
+  fi
   mv -f -- "$temp_file" "$config_path"
   printf '%s\t%s\t%s\t%s\n' "$config_path" "$rollback_backup" "$unit" "$port" >"$rollback_manifest"
   backup_file "$previous_file" "${unit}-${port}-before-listener-change"
@@ -3959,7 +4178,7 @@ manage_generic_systemd_listener() {
     printf '  2. 修改应用配置中的监听地址（自动回滚）\n'
     printf '  3. 恢复上一次由 CaddyCtl 修改的监听配置\n'
     printf '  0. 返回\n'
-    read -r -p "请选择 [0-3]：" mode
+    read -r -p "请选择 [0-3]：" mode || return 0
 
     case "$mode" in
     1)
@@ -3978,7 +4197,7 @@ manage_generic_systemd_listener() {
             IFS=$'\t' read -r config_path old_address <<< "${config_candidates[$selection]}"
             printf '  %d. %s（当前：%s）\n' "$((selection + 1))" "$config_path" "$old_address"
           done
-          read -r -p "请选择 [1-${#config_candidates[@]}]（直接回车改为手动填写）：" selection
+          read -r -p "请选择 [1-${#config_candidates[@]}]（直接回车改为手动填写）：" selection || return 0
           if [[ -z "$selection" ]]; then
             config_candidates=()
           elif [[ "$selection" =~ ^[0-9]+$ ]] && (( selection >= 1 && selection <= ${#config_candidates[@]} )); then
@@ -3991,7 +4210,7 @@ manage_generic_systemd_listener() {
         if (( ${#config_candidates[@]} > 0 )); then
           IFS=$'\t' read -r config_path old_address <<< "$selected_candidate"
           info "已识别配置：${config_path}；当前监听：${old_address}。"
-          read -r -p "自动备份、替换为 ${GENERIC_BIND_HOST}:${port} 并重启 ${unit}？[y/N，回车默认 N]：" automatic_answer
+          read -r -p "自动备份、替换为 ${GENERIC_BIND_HOST}:${port} 并重启 ${unit}？[y/N，回车默认 N]：" automatic_answer || return 0
           automatic_answer="${automatic_answer:-N}"
           case "$automatic_answer" in
             Y|y)
@@ -4013,7 +4232,7 @@ manage_generic_systemd_listener() {
       else
         info "端口存储在数据库或面板内部的服务无法由通用文本替换安全修改。"
       fi
-      read -r -p "是否手动指定应用文本配置文件？[y/N，回车默认 N]：" manual_config_answer
+      read -r -p "是否手动指定应用文本配置文件？[y/N，回车默认 N]：" manual_config_answer || return 0
       manual_config_answer="${manual_config_answer:-N}"
       case "$manual_config_answer" in
         Y|y) ;;
@@ -4021,8 +4240,8 @@ manage_generic_systemd_listener() {
         *) error "请输入 y 或 n。"; continue ;;
       esac
       printf '旧地址必须与文件内容完全一致，例如 0.0.0.0:%s 或 127.0.0.1:%s。\n' "$port" "$port"
-      read -r -p "应用配置文件绝对路径：" config_path
-      read -r -p "配置中的旧监听地址：" old_address
+      read -r -p "应用配置文件绝对路径：" config_path || return 0
+      read -r -p "配置中的旧监听地址：" old_address || return 0
       warn "将把 ${config_path} 中唯一的 ${old_address} 替换为 ${GENERIC_BIND_HOST}:${port}，并重启 ${unit}。"
       confirm_action "确认继续？" || { info "已取消。"; continue; }
       if apply_generic_systemd_listener_address "$unit" "$port" "$config_path" "$old_address" "$GENERIC_BIND_HOST"; then
@@ -4361,7 +4580,8 @@ replace_compose_port_mapping() {
     fi
     return 1
   fi
-  chmod --reference="$config_path" "$temp_file" || {
+  chown --reference="$config_path" "$temp_file" \
+    && chmod --reference="$config_path" "$temp_file" || {
     rm -f -- "$temp_file"
     return 1
   }
@@ -4398,12 +4618,12 @@ wait_for_docker_port_mapping() {
   local host_port="$1"
   local expected_host="$2"
   local expected_container_port="$3"
-  local mapping container_id container_name container_port mapped_host attempt
+  local mapping container_port mapped_host attempt
 
   for ((attempt = 1; attempt <= 10; attempt++)); do
     mapping="$(docker_mapping_for_host_port "$host_port" || true)"
     if [[ -n "$mapping" ]]; then
-      IFS=$'\t' read -r container_id container_name container_port mapped_host <<< "$mapping"
+      IFS=$'\t' read -r _ _ container_port mapped_host <<< "$mapping"
       if [[ "$mapped_host" == "$expected_host" && "$container_port" == "$expected_container_port" ]]; then
         return 0
       fi
@@ -4615,7 +4835,7 @@ show_docker_mapping_plan() {
   local current_host_ip="$4"
   local host_port="$5"
   local mode bind_host internal_port project service workdir config_files auto_apply_answer
-  local compat_target compat_container_id compat_container_name compat_network compat_gateway compat_gateway_display manual_container selection i preferred_index
+  local compat_target compat_container_name compat_network compat_gateway compat_gateway_display manual_container selection i preferred_index
   local -a compat_targets
 
   internal_port="${container_port%/tcp}"
@@ -4626,11 +4846,11 @@ show_docker_mapping_plan() {
   mapfile -t compat_targets < <(find_npm_gateway_targets)
   compat_gateway_display="<选择后确定>"
   if (( ${#compat_targets[@]} == 1 )); then
-    IFS=$'\t' read -r compat_container_id compat_container_name compat_network compat_gateway <<< "${compat_targets[0]}"
+    IFS=$'\t' read -r _ compat_container_name compat_network compat_gateway <<< "${compat_targets[0]}"
     compat_gateway_display="$compat_gateway"
   elif (( ${#compat_targets[@]} > 1 )); then
     compat_target="$(preferred_npm_gateway_target "${compat_targets[@]}")"
-    IFS=$'\t' read -r compat_container_id compat_container_name compat_network compat_gateway <<< "$compat_target"
+    IFS=$'\t' read -r _ compat_container_name compat_network compat_gateway <<< "$compat_target"
     compat_gateway_display="$compat_gateway（默认；检测到 ${#compat_targets[@]} 个网关）"
   fi
 
@@ -4648,7 +4868,7 @@ show_docker_mapping_plan() {
   printf '  3. [宿主机 Caddy] 仅发布到本机：127.0.0.1:%s:%s\n' "$host_port" "$internal_port"
   printf '  4. [公网] 任何来源可访问：0.0.0.0:%s:%s\n' "$host_port" "$internal_port"
   printf '  0. 返回\n'
-  read -r -p "请选择 [0-4]：" mode
+  read -r -p "请选择 [0-4]：" mode || return 0
 
   case "$mode" in
     1)
@@ -4659,7 +4879,7 @@ show_docker_mapping_plan() {
       if (( ${#compat_targets[@]} == 0 )); then
         warn "未自动检测到带 IPv4 Docker bridge 网关的 NPM 容器。"
         show_running_docker_containers
-        read -r -p "输入 NPM 容器名称或 ID（直接回车返回）: " manual_container
+        read -r -p "输入 NPM 容器名称或 ID（直接回车返回）: " manual_container || return 0
         [[ -n "$manual_container" ]] || return 0
         mapfile -t compat_targets < <(docker_gateway_targets_for_container "$manual_container")
       fi
@@ -4672,18 +4892,18 @@ show_docker_mapping_plan() {
       else
         preferred_index=1
         compat_target="$(preferred_npm_gateway_target "${compat_targets[@]}")"
-        IFS=$'\t' read -r compat_container_id compat_container_name compat_network compat_gateway <<< "$compat_target"
+        IFS=$'\t' read -r _ compat_container_name compat_network compat_gateway <<< "$compat_target"
         printf '\n检测到多个 NPM Docker 网络网关（回车使用推荐项）：\n'
         for ((i = 0; i < ${#compat_targets[@]}; i++)); do
-          IFS=$'\t' read -r compat_container_id compat_container_name compat_network compat_gateway <<< "${compat_targets[$i]}"
-          if [[ "$compat_targets[$i]" == "$compat_target" ]]; then
+          IFS=$'\t' read -r _ compat_container_name compat_network compat_gateway <<< "${compat_targets[$i]}"
+          if [[ "${compat_targets[$i]}" == "$compat_target" ]]; then
             preferred_index=$((i + 1))
             printf '  %d. 容器 %s，网络 %s，网关 %s [推荐]\n' "$((i + 1))" "$compat_container_name" "$compat_network" "$compat_gateway"
           else
             printf '  %d. 容器 %s，网络 %s，网关 %s\n' "$((i + 1))" "$compat_container_name" "$compat_network" "$compat_gateway"
           fi
         done
-        read -r -p "请选择 [1-${#compat_targets[@]}，默认 ${preferred_index}]: " selection
+        read -r -p "请选择 [1-${#compat_targets[@]}，默认 ${preferred_index}]: " selection || return 0
         selection="${selection:-$preferred_index}"
         if [[ ! "$selection" =~ ^[0-9]+$ ]] || (( selection < 1 || selection > ${#compat_targets[@]} )); then
           error "无效选项：$selection"
@@ -4691,7 +4911,7 @@ show_docker_mapping_plan() {
         fi
         compat_target="${compat_targets[$((selection - 1))]}"
       fi
-      IFS=$'\t' read -r compat_container_id compat_container_name compat_network compat_gateway <<< "$compat_target"
+      IFS=$'\t' read -r _ compat_container_name compat_network compat_gateway <<< "$compat_target"
       if ! is_local_upstream_host "$compat_gateway"; then
         error "检测到的 Docker 网关 ${compat_gateway} 不是本机地址，无法作为端口发布地址。"
         return 1
@@ -4794,14 +5014,14 @@ show_native_listener_launch_info() {
 }
 
 local_service_listener_assistant() {
-  local port listener process docker_mapping container_id container_name container_port host_ip
+  local port listener process docker_mapping container_id container_name container_port host_ip unit
 
   while true; do
     printf '\n%s本机服务端口监听助手%s\n' "$BOLD" "$RESET"
     info "先列出本机服务，再输入需要查看的端口。"
     if ! uses_openrc; then info "可将手工启动的 Kopia 接管为 systemd 服务。"; fi
     show_all_local_listeners
-    read -r -p "输入需要管理的 TCP 端口；输入 d 查看全部 Docker 容器内部监听（查询后返回此处；直接回车返回主菜单）：" port
+    read -r -p "输入需要管理的 TCP 端口；输入 d 查看全部 Docker 容器内部监听（查询后返回此处；直接回车返回主菜单）：" port || return 0
     [[ -n "$port" ]] || return 0
     case "$port" in
       d|D)
@@ -4853,6 +5073,21 @@ local_service_listener_assistant() {
   fi
 }
 
+is_caddy_l4_panel_site() {
+  local domain="$1"
+  local target="${2:-}"
+
+  [[ -n "$target" ]] || target="$(site_path_for_domain "$domain")"
+  if [[ -f "$target" ]] && grep -Fq '# 由 CaddyCtl 管理：443 SNI 分流后的 3x-ui 面板入口。' "$target"; then
+    return 0
+  fi
+  if caddy_l4_config_present && [[ -f "$CADDY_L4_STATE_FILE" ]] \
+      && awk -F '\t' -v d="${domain,,}" '$1 == "P" && tolower($2) == d {found=1} END {exit !found}' "$CADDY_L4_STATE_FILE"; then
+    return 0
+  fi
+  return 1
+}
+
 delete_proxy() {
   local domain target rollback_file answer
 
@@ -4871,6 +5106,11 @@ delete_proxy() {
   select_site_choice "输入需要删除的站点编号：" || return 1
   domain="$SELECTED_SITE_DOMAIN"
   target="$SELECTED_SITE_PATH"
+
+  if is_caddy_l4_panel_site "$domain" "$target"; then
+    error "域名 ${domain} 是当前 443 端口复用（caddy-l4）管理的面板入口，不能在此直接删除。请通过主菜单第 15 项（443 端口复用）管理或关闭。"
+    return 1
+  fi
 
   read -r -p "确认删除 $domain 的反向代理配置？[Y/n，回车确认]：" answer || {
     info "已取消。"
@@ -4934,9 +5174,9 @@ show_logs() {
 show_listeners() {
   printf '\n%sCaddy 端口监听与 Docker 映射%s\n' "$BOLD" "$RESET"
   if command -v ss >/dev/null 2>&1; then
-    ss -ltnp 2>/dev/null | sed -n '1p;/caddy/p;/docker-proxy/p;/:80 /p;/:443 /p' | localize_ss_listener_header
+    ss -ltnp 2>/dev/null | sed -nE '1{p;d}; /caddy|docker-proxy|:(80|443)[[:space:]]/p' | localize_ss_listener_header
   elif command -v netstat >/dev/null 2>&1; then
-    netstat -ltnp 2>/dev/null | sed -n '1,2p;/caddy/p;/docker-proxy/p;/:80 /p;/:443 /p' | localize_netstat_listener_header
+    netstat -ltnp 2>/dev/null | sed -nE '1,2{p;d}; /caddy|docker-proxy|:(80|443)[[:space:]]/p' | localize_netstat_listener_header
   else
     warn "未找到 ss 或 netstat。"
   fi
@@ -4980,12 +5220,17 @@ service_value() {
 status_line() {
   local installed="未安装" version="-" active="未运行" enabled="未启用" site_count="0"
   local installed_color="$YELLOW" active_color="$YELLOW" enabled_color="$YELLOW"
-  local service_active service_enabled l4_text l4_color panel_text panel_color reality_text reality_color
+  local service_active service_enabled l4_text l4_color panel_text panel_color reality_text reality_color runtime_bin
 
   if [[ -x "$REAL_CADDY" ]]; then
     installed="已安装"
     installed_color="$GREEN"
-    version="$($REAL_CADDY version 2>/dev/null || printf '未知')"
+    runtime_bin="$(caddy_runtime_binary)"
+    if [[ -x "$runtime_bin" ]]; then
+      version="$("$runtime_bin" version 2>/dev/null || printf '未知')"
+    else
+      version="$("$REAL_CADDY" version 2>/dev/null || printf '未知')"
+    fi
   fi
 
   service_active="$(service_value is-active)"
@@ -5097,7 +5342,7 @@ show_status_detail() {
   [[ "$pid" =~ ^[1-9][0-9]*$ ]] && printf '主进程 PID：%s\n' "$pid"
   [[ -n "$started" && "$started" != "n/a" ]] && printf '本次启动时间：%s\n' "$started"
 
-  read -r -p "是否查看原始 systemd 服务详情？[y/N，回车默认 N]：" answer
+  read -r -p "是否查看原始 systemd 服务详情？[y/N，回车默认 N]：" answer || return 0
   [[ "$answer" =~ ^[Yy]$ ]] || return 0
   printf '\n%s原始 systemd 服务详情%s\n' "$BOLD" "$RESET"
   systemctl status caddy --no-pager -l 2>/dev/null || true

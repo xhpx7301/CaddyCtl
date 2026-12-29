@@ -4,7 +4,8 @@
 set -Eeuo pipefail
 
 readonly SOURCE_URL="${CADDYCTL_SOURCE_URL:-https://raw.githubusercontent.com/xhpx7301/CaddyCtl/main/caddyctl.sh}"
-readonly TEMP_DIR="$(mktemp -d)"
+TEMP_DIR="$(mktemp -d)"
+readonly TEMP_DIR
 readonly MANAGER_SCRIPT="${TEMP_DIR}/caddyctl.sh"
 
 cleanup() {
@@ -25,20 +26,51 @@ cache_busted_github_raw_url() {
   esac
 }
 
+wget_is_gnu() {
+  wget --version 2>/dev/null | awk '/GNU Wget/ { found = 1 } END { exit !found }'
+}
+
+extract_first_github_sha() {
+  awk '
+    {
+      if (found) next
+      rest = $0
+      while (match(rest, /"sha"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"/)) {
+        token = substr(rest, RSTART, RLENGTH)
+        rest = substr(rest, RSTART + RLENGTH)
+        sub(/^"sha"[[:space:]]*:[[:space:]]*"/, "", token)
+        sub(/"$/, "", token)
+        if (length(token) == 40) {
+          print tolower(token)
+          found = 1
+          next
+        }
+      }
+    }
+  '
+}
+
 download_url_to_file() {
   local source_url="$1"
   local destination="$2"
 
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --proto '=https' --tlsv1.2 \
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
       --retry 3 --retry-delay 1 --connect-timeout 15 \
       -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' \
       "$source_url" -o "$destination"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$destination" \
-      --tries=3 --timeout=15 \
-      --header='Cache-Control: no-cache' --header='Pragma: no-cache' \
-      "$source_url"
+    [[ "$source_url" == https://* ]] || return 1
+    if wget_is_gnu; then
+      wget -qO "$destination" \
+        --https-only --tries=3 --timeout=15 \
+        --header='Cache-Control: no-cache' --header='Pragma: no-cache' \
+        "$source_url"
+    else
+      wget -q -O "$destination" -T 15 \
+        --header='Cache-Control: no-cache' --header='Pragma: no-cache' \
+        "$source_url"
+    fi
   else
     return 1
   fi
@@ -59,14 +91,20 @@ github_raw_immutable_url() {
   api_url="https://api.github.com/repos/${owner}/${repository}/commits/${revision}"
 
   if command -v curl >/dev/null 2>&1; then
-    commit="$(curl -fsSL --proto '=https' --tlsv1.2 \
+    commit="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
       --retry 2 --retry-delay 1 --connect-timeout 15 \
       -H 'Accept: application/vnd.github+json' "$api_url" \
-      | sed -n 's/^[[:space:]]*"sha":[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' | head -n 1)" || return 1
+      | extract_first_github_sha)" || return 1
   elif command -v wget >/dev/null 2>&1; then
-    commit="$(wget -qO- --tries=2 --timeout=15 \
-      --header='Accept: application/vnd.github+json' "$api_url" \
-      | sed -n 's/^[[:space:]]*"sha":[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' | head -n 1)" || return 1
+    if wget_is_gnu; then
+      commit="$(wget -qO- --https-only --tries=2 --timeout=15 \
+        --header='Accept: application/vnd.github+json' "$api_url" \
+        | extract_first_github_sha)" || return 1
+    else
+      commit="$(wget -q -O - -T 15 \
+        --header='Accept: application/vnd.github+json' "$api_url" \
+        | extract_first_github_sha)" || return 1
+    fi
   else
     return 1
   fi

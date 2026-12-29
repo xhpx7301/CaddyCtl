@@ -20,6 +20,11 @@ on:
         type: boolean
         required: false
         default: false
+      update_latest:
+        description: "Also update rolling caddy-l4-latest release when specifying a custom caddy_version"
+        type: boolean
+        required: false
+        default: false
   schedule:
     # Weekly Sunday 21:00 UTC (Monday 05:00 Asia/Shanghai)
     - cron: "0 21 * * 0"
@@ -44,6 +49,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INPUT_CADDY_VERSION: ${{ inputs.caddy_version }}
           FORCE_PUBLISH: ${{ inputs.force_publish }}
+          INPUT_UPDATE_LATEST: ${{ inputs.update_latest }}
         run: |
           set -euo pipefail
           if [[ -n "$INPUT_CADDY_VERSION" ]]; then
@@ -55,15 +61,20 @@ jobs:
           TAG="caddy-l4-${CADDY_VER}"
 
           SHOULD_BUILD="true"
-          if [[ "${GITHUB_EVENT_NAME}" == "schedule" && "${FORCE_PUBLISH}" != "true" ]]; then
+          if [[ -z "$INPUT_CADDY_VERSION" && "${FORCE_PUBLISH}" != "true" ]]; then
             if gh release view "$TAG" >/dev/null 2>&1; then
-              echo "Release ${TAG} already exists; skipping scheduled rebuild."
+              echo "Release ${TAG} already exists and force_publish is false; skipping rebuild."
               SHOULD_BUILD="false"
             fi
+          fi
+          UPDATE_LATEST="false"
+          if [[ -z "$INPUT_CADDY_VERSION" || "${INPUT_UPDATE_LATEST}" == "true" ]]; then
+            UPDATE_LATEST="true"
           fi
           echo "caddy_version=${CADDY_VER}" >> "$GITHUB_OUTPUT"
           echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "update_latest=${UPDATE_LATEST}" >> "$GITHUB_OUTPUT"
 
       - name: Setup Go
         if: steps.resolve.outputs.should_build == 'true'
@@ -149,6 +160,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CADDY_VER: ${{ steps.resolve.outputs.caddy_version }}
           RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
+          UPDATE_LATEST: ${{ steps.resolve.outputs.update_latest }}
         run: |
           set -euo pipefail
           NOTES_FILE="$(mktemp)"
@@ -172,19 +184,24 @@ jobs:
           else
             gh release create "$RELEASE_TAG" dist/caddy-l4-linux-amd64 dist/caddy-l4-linux-arm64 dist/SHA256SUMS dist/build-info.json \
               --title "Prebuilt caddy-l4 ${CADDY_VER}" \
-              --notes-file "$NOTES_FILE"
+              --notes-file "$NOTES_FILE" \
+              --latest=false
           fi
 
-          # Update rolling caddy-l4-latest tag to the same verified commit & artifacts
-          git tag -f caddy-l4-latest
-          git push -f origin refs/tags/caddy-l4-latest
-          if gh release view caddy-l4-latest >/dev/null 2>&1; then
-            gh release upload caddy-l4-latest dist/caddy-l4-linux-amd64 dist/caddy-l4-linux-arm64 dist/SHA256SUMS dist/build-info.json --clobber
-            gh release edit caddy-l4-latest --title "Prebuilt caddy-l4 (latest: ${CADDY_VER})" --notes-file "$NOTES_FILE" --latest
+          if [[ "${UPDATE_LATEST}" == "true" ]]; then
+            # Update rolling caddy-l4-latest tag to the same verified commit & artifacts
+            git tag -f caddy-l4-latest
+            git push -f origin refs/tags/caddy-l4-latest
+            if gh release view caddy-l4-latest >/dev/null 2>&1; then
+              gh release upload caddy-l4-latest dist/caddy-l4-linux-amd64 dist/caddy-l4-linux-arm64 dist/SHA256SUMS dist/build-info.json --clobber
+              gh release edit caddy-l4-latest --title "Prebuilt caddy-l4 (latest: ${CADDY_VER})" --notes-file "$NOTES_FILE" --latest
+            else
+              gh release create caddy-l4-latest dist/caddy-l4-linux-amd64 dist/caddy-l4-linux-arm64 dist/SHA256SUMS dist/build-info.json \
+                --title "Prebuilt caddy-l4 (latest: ${CADDY_VER})" \
+                --notes-file "$NOTES_FILE" \
+                --latest
+            fi
           else
-            gh release create caddy-l4-latest dist/caddy-l4-linux-amd64 dist/caddy-l4-linux-arm64 dist/SHA256SUMS dist/build-info.json \
-              --title "Prebuilt caddy-l4 (latest: ${CADDY_VER})" \
-              --notes-file "$NOTES_FILE" \
-              --latest
+            echo "Custom caddy_version (${CADDY_VER}) requested without update_latest=true; preserving rolling caddy-l4-latest."
           fi
           rm -f "$NOTES_FILE"
